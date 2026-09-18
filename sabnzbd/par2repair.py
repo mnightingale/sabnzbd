@@ -259,7 +259,7 @@ class RepairSession:
         return result
 
     @property
-    def last_error(self) -> Optional[sabctools.Par2LastError]:
+    def last_error(self) -> Optional["sabctools.Par2LastError"]:
         """Why the last call failed, or None where it did not."""
         return self.repairer.last_error if self.repairer else None
 
