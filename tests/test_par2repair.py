@@ -219,44 +219,33 @@ class TestArticleBackedBlocks:
 
 
 class TestPar2MemoryLimit:
-    """par2 defaults to half the host's physical memory. We give it half of
+    """par2 defaults to half the host's physical memory. We give it a quarter of
     get_memory() instead, which is clamped by any cgroup limit."""
 
-    def test_half_of_available_memory(self):
+    def test_a_quarter_of_available_memory(self):
         with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(8192 * MEBI)):
-            assert memory_limit() == int(4096 * MEBI)
+            assert memory_limit() == int(2048 * MEBI)
 
-    def test_configured_limit_wins(self):
-        with mock.patch.object(cfg.par2_memory_limit, "get_int", return_value=int(512 * MEBI)):
-            with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(8192 * MEBI)):
-                assert memory_limit() == int(512 * MEBI)
-
-    def test_blank_falls_back_to_the_calculation(self):
-        with mock.patch.object(cfg.par2_memory_limit, "get_int", return_value=0):
-            with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(8192 * MEBI)):
-                assert memory_limit() == int(4096 * MEBI)
-
-    def test_configured_limit_is_still_bounded(self):
-        """A value larger than the machine has must not be handed to par2 whole."""
-        with mock.patch.object(cfg.par2_memory_limit, "get_int", return_value=int(64 * GIGI)):
-            with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(8192 * MEBI)):
-                assert memory_limit() == int(8192 * MEBI) - PAR2_RESERVED_MEMORY
+    def test_the_article_cache_has_its_own_claim(self):
+        """Both are taken out of the same memory, so the cache's share is not par2's."""
+        with mock.patch.object(cfg.cache_limit, "get_int", return_value=int(7 * GIGI)):
+            with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(8 * GIGI)):
+                assert memory_limit() == int(8 * GIGI) - PAR2_RESERVED_MEMORY - int(7 * GIGI)
 
     def test_never_zero_on_a_tiny_budget(self):
         """Reserved headroom can exceed the whole budget; par2 reads 0 as "decide for
         yourself", which would throw away the clamp entirely."""
-        with mock.patch.object(cfg.par2_memory_limit, "get_int", return_value=0):
-            with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(128 * MEBI)):
-                assert memory_limit() == PAR2_MINIMUM_MEMORY
+        with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(128 * MEBI)):
+            assert memory_limit() == PAR2_MINIMUM_MEMORY
 
     def test_respects_a_cgroup_limit(self):
         # get_memory() already returns min(physical, cgroup), so a container with a
-        # 2GB budget must not be handed half of the host's 32GB
+        # 2GB budget must not be handed a share of the host's 32GB
         with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(2 * GIGI)):
-            assert memory_limit() == int(GIGI)
+            assert memory_limit() == int(512 * MEBI)
 
     def test_falls_back_when_memory_is_unknown(self):
-        # Same 256MB assumption par2 makes for itself, and no clamp to apply
+        # A conservative guess at the machine, and no clamp to apply
         with mock.patch("sabnzbd.par2repair.get_memory", return_value=0):
             assert memory_limit() == int(128 * MEBI)
 
@@ -268,8 +257,8 @@ class TestPar2MemoryLimit:
         with mock.patch("sabnzbd.par2repair.get_memory", return_value=int(16384 * MEBI)):
             with mock.patch.object(sys, "maxsize", 2**31 - 1):
                 assert memory_limit() == int(1024 * MEBI)
-            # 64-bit gets the full half
-            assert memory_limit() == int(8192 * MEBI)
+            # 64-bit gets the full quarter
+            assert memory_limit() == int(4096 * MEBI)
 
 
 class TestPar2Threads:
@@ -284,20 +273,19 @@ class TestPar2Threads:
             session.open([])
         return repairer.call_args.kwargs
 
-    def test_defaults_to_every_usable_cpu(self, tmp_path):
+    def test_leaves_one_cpu_for_the_rest_of_sabnzbd(self, tmp_path):
         with mock.patch("sabnzbd.par2repair.get_cpus", return_value=4):
-            assert self.opened_with(tmp_path)["threads"] == 4
+            assert self.opened_with(tmp_path)["threads"] == 3
 
-    def test_configured_value_wins(self, tmp_path):
-        with mock.patch.object(cfg.par2_threads, "get", return_value=2):
-            with mock.patch("sabnzbd.par2repair.get_cpus", return_value=16):
-                assert self.opened_with(tmp_path)["threads"] == 2
+    def test_a_single_cpu_still_gets_a_thread(self, tmp_path):
+        with mock.patch("sabnzbd.par2repair.get_cpus", return_value=1):
+            assert self.opened_with(tmp_path)["threads"] == 1
 
     def test_falls_back_to_par2_when_undetectable(self, tmp_path):
         """Zero hands the decision back to par2, which is better than guessing 1"""
         with mock.patch("sabnzbd.par2repair.get_cpus", return_value=0):
             assert self.opened_with(tmp_path)["threads"] == 0
 
-    def test_file_threads_are_left_alone(self, tmp_path):
+    def test_file_threads_are_left_to_par2(self, tmp_path):
         """This one is about I/O concurrency, not CPU count - par2's 2 stands"""
-        assert self.opened_with(tmp_path)["file_threads"] == cfg.par2_file_threads()
+        assert "file_threads" not in self.opened_with(tmp_path)

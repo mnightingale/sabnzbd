@@ -54,26 +54,20 @@ from sabnzbd.nzb.object import NzbObject
 def memory_limit() -> int:
     """Bytes par2 may use for its output buffers.
 
-    cfg.par2_memory_limit takes KMGT notation like cache_limit does, and wins when set.
-    Left blank it follows the calculation par2 makes for itself - half the memory it
-    believes it has - except sourced from get_memory(), which clamps to any cgroup
-    limit. par2 asks the OS for the host's physical memory, so left to its own devices
-    it would size against memory a container is not allowed to touch.
-
-    Either way the result is held to what is actually available, minus headroom for the
-    rest of SABnzbd, in the same way ArticleCache bounds its cache.
+    par2 asks the OS for the host's physical memory and takes half of it, so left to its
+    own devices it would size against memory a container is not allowed to touch. The
+    figure here comes from get_memory(), which clamps to any cgroup limit, and is a
+    quarter rather than a half because the article cache has its own claim on the same
+    memory and the rest of SABnzbd has to live in what is left.
     """
     memory = get_memory()
 
-    if configured := cfg.par2_memory_limit.get_int():
-        limit = configured
-    else:
-        # par2's own default, on the memory we are really allowed to use
-        limit = (memory or int(256 * MEBI)) // 2
+    # A quarter of what we are really allowed to use, or of a guess at it
+    limit = (memory or int(512 * MEBI)) // 4
 
     # Skipped when memory could not be determined, or the clamp would be meaningless
     if memory:
-        limit = min(limit, max(0, memory - PAR2_RESERVED_MEMORY))
+        limit = min(limit, max(0, memory - PAR2_RESERVED_MEMORY - cfg.cache_limit.get_int()))
 
     # par2 limits itself on 32-bit to avoid exhausting the addressable space
     if sys.maxsize <= 2**32:
@@ -119,13 +113,20 @@ class RepairSession:
     def open(self, extrafiles: list[str]) -> sabctools.Par2Result:
         """Create the repairer and read the par2 packets."""
         basepath = os.path.dirname(self.parfile)
+
+        # par2 counts the host's CPUs for itself, which ignores a cgroup quota. One is
+        # left for the downloader and the assembler, which run alongside a repair; only
+        # where the count cannot be read at all does par2 decide for itself.
+        cpus = get_cpus()
+
+        # file_threads is left out: it sizes I/O concurrency rather than CPU work, and
+        # par2's own default of 2 is what we would ask for
         self.repairer = sabctools.Par2Repairer(
             self.parfile,
             extrafiles=extrafiles,
             basepath=basepath,
             memory_limit=memory_limit(),
-            threads=cfg.par2_threads() or get_cpus(),
-            file_threads=cfg.par2_file_threads(),
+            threads=max(1, cpus - 1) if cpus else 0,
         )
         self.repairer.progress_callback = self._on_progress
         self.repairer.file_done_callback = self._on_file_done
