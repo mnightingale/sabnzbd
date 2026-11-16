@@ -267,7 +267,7 @@ class URLGrabber(Thread):
                     # Locked, so that changes to the future_nzo are picked up by the new nzo
                     with NZBQUEUE_LOCK:
                         # Add the new job to the queue
-                        res, _ = sabnzbd.nzbparser.add_nzbfile(
+                        res, nzo_ids = sabnzbd.nzbparser.add_nzbfile(
                             path,
                             pp=future_nzo.pp,
                             script=future_nzo.script,
@@ -287,7 +287,8 @@ class URLGrabber(Thread):
                         self.add(url, future_nzo, when=300)
                     elif res is AddNzbFileResult.ERROR:
                         # Error already thrown
-                        self.fail_to_history(future_nzo, url)
+                        if future_nzo.nzo_id not in nzo_ids:
+                            self.fail_to_history(future_nzo, url)
                     elif res is AddNzbFileResult.PREQUEUE_REJECTED:
                         # Pre-queue script rejected the NZB - silently discard (normal behavior)
                         logging.info("Pre-queue script rejected NZB from %s", url)

@@ -808,7 +808,7 @@ class TestProcessJobMissingArticles:
 
     @staticmethod
     def _process_job(
-        nzo: mock.Mock, rars: list[str] = (), unpack_error: int = 0, re_add: bool = False
+        nzo: mock.Mock, rars: list[str] = (), unpack_error: int = 0, re_add: bool = False, abort_in_repair: bool = False
     ) -> dict[str, mock.Mock]:
         file_sorter = mock.Mock()
         file_sorter.sorter_active = False
@@ -842,6 +842,13 @@ class TestProcessJobMissingArticles:
         ):
             mocks["globber"].return_value = ["file_one", "file_two"]
             mocks["parring"].return_value = (False, re_add)
+            if abort_in_repair:
+
+                def abort(nzo):
+                    nzo.pp_active = False
+                    return False, re_add
+
+                mocks["parring"].side_effect = abort
             mocks["build_filelists"].return_value = ([], list(rars), [], [], [])
             mocks["unpacker"].return_value = (unpack_error, [])
             mocks["remove_unwanted_files"].return_value = ([], False)
@@ -901,6 +908,13 @@ class TestProcessJobMissingArticles:
         assert nzo.status == Status.FAILED
         assert nzo.fail_msg
         mocks["unpacker"].assert_not_called()
+
+    def test_abort_during_repair_skips_unpacking(self):
+        nzo = self._make_nzo(bytes_missing=0, extrapars={"test_job": []}, unpack=True)
+        mocks = self._process_job(nzo, rars=["test_job.rar"], abort_in_repair=True)
+        mocks["unpacker"].assert_not_called()
+        assert nzo.status == Status.FAILED
+        assert nzo.fail_msg == "Post-processing was aborted"
 
     def test_missing_articles_with_par2_is_completed(self):
         # Repair either succeeded or par_error already failed the job
