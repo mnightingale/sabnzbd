@@ -210,6 +210,13 @@ class Assembler(Thread):
         for writer in writers:
             writer.close()
 
+    def rename_file(self, nzf: NzbFile, path: str) -> None:
+        """Rename a file that is being written, an open handle keeps writing to it"""
+        with nzf.file_lock, self.writers_lock:
+            if os.path.lexists(nzf.filepath):
+                os.replace(nzf.filepath, path)
+            nzf.filepath = path
+
     def flush_writer(self, nzf: NzbFile) -> None:
         """Wait for the streamed writes of this file, marking the articles of any that failed
         as not on disk and raising the first failure"""
@@ -396,6 +403,9 @@ class Assembler(Thread):
                             self.clear_ready_bytes(nzf)
 
                         if file_done and not write_failed:
+                            with nzo.lock:
+                                filepath = nzf.filepath
+
                             # Clean-up admin data
                             logging.info("Decoding finished %s", filepath)
                             nzf.remove_admin()

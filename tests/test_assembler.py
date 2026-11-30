@@ -1244,7 +1244,7 @@ class TestWriterCache:
             writer.flush.side_effect = OSError(errno.EIO, "Input/output error", nzf.filepath)
         writer.failed_ranges.return_value = [(0, 100)]
         assembler.writers[nzf.nzf_id] = writer
-        nzo = mock.Mock(pp_or_finished=False)
+        nzo = mock.MagicMock(pp_or_finished=False)
 
         with (
             mock.patch.object(Assembler, "assemble"),
