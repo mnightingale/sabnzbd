@@ -181,9 +181,9 @@ class NewsWrapper:
 
         Streaming is refused whenever the bytes are still needed in memory. The first
         article of a file is the clearest case: until the filename has been checked,
-        decode_yenc uses the data to derive md5of16k and to rename the file, and the
-        file has no path to write to yet. Those articles take the cache path exactly as
-        before, so the in-memory route stays live in every configuration.
+        decode_yenc uses the data to derive md5of16k and to rename the file. Those
+        articles take the cache path exactly as before, so the in-memory route stays
+        live in every configuration.
 
         It is also refused while the download directory is not keeping up with writes
         placed where they belong.
@@ -484,6 +484,9 @@ class NewsWrapper:
 
                     block_size = max_end = None
                     if article:
+                        # Give the file its path under its NZB name before its first article is decoded
+                        if not article.nzf.nzo.precheck:
+                            article.nzf.prepare_filepath()
                         # The par2 block size to split the article's CRC at, 0 while no par2 set describes its file
                         block_size = article.nzf.nzo.par2_block_size(article.nzf.filename)
                         # Bounds a streamed body to the file: one whose range ends past it is discarded

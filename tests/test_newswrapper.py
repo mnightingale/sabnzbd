@@ -196,6 +196,24 @@ class TestRequestBounds:
         nw.decoder.expect.assert_called_once_with(article, None, block_size=block_size, max_end=file_size)
         assert real_decoder.pending == (article,)
 
+    @pytest.mark.parametrize("precheck", [False, True])
+    def test_requesting_an_article_gives_its_file_a_path(self, monkeypatch, precheck):
+        server = mock.Mock(pipelining_requests=1)
+        nw = newswrapper.NewsWrapper(server, 0)
+        nw.nntp = mock.Mock(write_buffer=b"")
+        nw.nntp.sock.send.side_effect = len
+        nw.decoder = mock.Mock(expected=0)
+        article = mock.Mock()
+        article.nzf.nzo.removed_from_queue = False
+        article.nzf.nzo.precheck = precheck
+        nw.next_request = (b"BODY <test@example.invalid>\r\n", article)
+        monkeypatch.setattr(newswrapper.NewsWrapper, "prepare_request", mock.Mock(return_value=True))
+        monkeypatch.setattr(newswrapper.NewsWrapper, "article_sink", mock.Mock(return_value=None))
+
+        nw.write()
+
+        assert article.nzf.prepare_filepath.called is not precheck
+
 
 class TestReadPath:
     @pytest.mark.skipif(not sabctools.openssl_linked, reason="Decoder.recv needs the linked OpenSSL")
