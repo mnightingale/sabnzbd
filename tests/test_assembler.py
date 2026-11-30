@@ -1226,6 +1226,37 @@ class TestWriterCache:
         downloader.pause.assert_called_once()
         nzf.forget_failed_writes.assert_called_once_with([(150, 100), (400, 50)])
 
+    @pytest.mark.parametrize("name", ["streamed.rar", "streamed.par2"])
+    @pytest.mark.parametrize("flush_fails", [True, False])
+    def test_a_file_whose_flush_failed_is_not_finished(self, assembler, tmp_path, name, flush_fails):
+        nzf = self.make_nzf(tmp_path, name)
+        open(nzf.filepath, "wb").close()
+        nzf.prepare_filepath.return_value = nzf.filepath
+        writer = mock.Mock()
+        if flush_fails:
+            writer.flush.side_effect = OSError(errno.EIO, "Input/output error", nzf.filepath)
+        writer.failed_ranges.return_value = [(0, 100)]
+        assembler.writers[nzf.nzf_id] = writer
+        nzo = mock.Mock(pp_or_finished=False)
+
+        with (
+            mock.patch.object(Assembler, "assemble"),
+            mock.patch.object(Assembler, "check_encrypted_and_unwanted"),
+            mock.patch.object(assembler, "diskspace_check"),
+            mock.patch("sabnzbd.assembler.rarfile.is_rarfile", return_value=name.endswith(".rar")),
+            mock.patch("sabnzbd.assembler.par2file.is_par2_file", return_value=name.endswith(".par2")),
+            mock.patch.object(sabnzbd, "Downloader", create=True) as downloader,
+        ):
+            downloader.paused = False
+            assembler.queue.put(AssemblerTask(nzo, nzf, True, False, True))
+            assembler.stop()
+            assembler.run()
+
+        assert writer.close.called
+        assert nzf.remove_admin.called is not flush_fails
+        assert nzo.add_to_direct_unpacker.called is (not flush_fails and name.endswith(".rar"))
+        assert nzo.handle_par2.called is (not flush_fails and name.endswith(".par2"))
+
     def test_a_deleted_job_gets_no_new_handle(self, assembler, tmp_path):
         nzf = self.make_nzf(tmp_path, "deleted")
         nzf.nzo.status = Status.DELETED

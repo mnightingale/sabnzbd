@@ -358,6 +358,7 @@ class Assembler(Thread):
                         logging.debug("Prepare filepath failed for file %s in job %s", nzf.filename, nzo.final_name)
                         continue
 
+                    write_failed = False
                     try:
                         logging.debug("Decoding part of %s", filepath)
                         self.assemble(nzo, nzf, file_done, allow_non_contiguous, direct_write)
@@ -371,6 +372,7 @@ class Assembler(Thread):
                     except IOError as err:
                         # If job was deleted/finished or in active post-processing, ignore error
                         if not nzo.pp_or_finished:
+                            write_failed = True
                             if sabnzbd.filesystem.out_of_space(err):
                                 logging.error(T("Disk full! Forcing Pause"))
                             else:
@@ -387,6 +389,7 @@ class Assembler(Thread):
                         if file_done:
                             self.clear_ready_bytes(nzf)
 
+                        if file_done and not write_failed:
                             # Clean-up admin data
                             logging.info("Decoding finished %s", filepath)
                             nzf.remove_admin()
