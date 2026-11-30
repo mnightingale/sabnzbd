@@ -742,6 +742,7 @@ class TestRenameOnDisk:
             file_name=yenc_name,
             crc=0,
             file_size=len(data),
+            md5of16k=None,
         )
         decoder.decode_yenc(nzf.decodetable[0], response)
 
