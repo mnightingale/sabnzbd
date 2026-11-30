@@ -699,6 +699,19 @@ class TestRenameOnDisk:
         sabnzbd.Assembler.flush_writer(nzf)
         assert self.read(os.path.join(nzo.download_path, "real.rar")) == b"a" * 16 + b"b" * 16 + b"c" * 16
 
+    def test_open_file_renamed_into_par2_subdirectory(self, nzo):
+        nzf = nzo.files[0]
+        self.start_writing(nzf, b"a" * 16)
+        writer = sabnzbd.Assembler.get_writer(nzf, stream=True)
+
+        nzo.md5of16k = {b"a" * 16: "sub/real.rar"}
+        nzo.verify_all_filenames_and_resort()
+
+        writer.write(b"b" * 16, 16)
+        sabnzbd.Assembler.flush_writer(nzf)
+        assert nzf.filepath == os.path.join(nzo.download_path, "sub", "real.rar")
+        assert self.read(nzf.filepath) == b"a" * 16 + b"b" * 16
+
     def test_yenc_name_held_by_another_file_does_not_rename_repeatedly(self, nzo):
         holder, nzf = nzo.files[:2]
         holder.filename = holder_name = "Some.Movie.2020.part01.rar"
