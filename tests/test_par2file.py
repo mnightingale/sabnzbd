@@ -42,6 +42,7 @@ from sabnzbd.par2file import (
     PAR_UNICODE_FILE_ID,
     FilePar2Info,
     match_par2_blocks,
+    par2_block_matches,
     parse_par2_file,
     uncovered_blocks,
 )
@@ -575,3 +576,11 @@ class TestMatchPar2Blocks:
             article.block_crcs = None
         assert match_par2_blocks(articles, len(data), [expected]) is expected
         assert match_par2_blocks(articles[:4], None, [expected]) is expected
+
+    def test_only_blocks_the_range_touches_count(self):
+        data = self.data(1, 4500)
+        candidates = [self.candidate("other.bin", self.data(2, 4500)), self.candidate("one.bin", data)]
+        articles = self.articles(data, 700, self.BLOCKSIZE, range(1, 7))
+        assert par2_block_matches(articles, len(data), candidates, 2100, 2800) == ({1: 1}, {0})
+        assert par2_block_matches(articles, len(data), candidates, 1400, 2100) == ({1: 2}, {0})
+        assert par2_block_matches(articles, len(data), candidates) == ({1: 4}, {0})
