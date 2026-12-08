@@ -24,7 +24,6 @@ import re
 import time
 import threading
 import logging
-from contextlib import suppress
 from typing import Iterator, Optional
 
 import rars
@@ -60,6 +59,10 @@ class DirectUnpacker(threading.Thread):
         self.cancellation: Optional[rars.CancellationToken] = None
         self.extraction_finished = threading.Event()
         self.extraction_finished.set()
+        self.abort_finished = threading.Event()
+        self.abort_finished.set()
+        self.abort_written: list[str] = []
+        self.clean_up_left_to_worker: bool = False
         self.extracting: bool = False
         self.killed: bool = False
         self.next_file_lock = threading.Condition(threading.RLock())
@@ -181,14 +184,22 @@ class DirectUnpacker(threading.Thread):
             # Wait for the 1st volume to appear
             self.wait_for_next_volume()
 
-        with START_STOP_LOCK:
-            # Set the thread to killed so it never gets restarted by accident
-            self.killed = True
-            self.extracting = False
-            self.reset_active()
-            if self in ACTIVE_UNPACKERS:
-                ACTIVE_UNPACKERS.remove(self)
-            logging.debug("Closing DirectUnpack for %s", self.nzo.final_name)
+        while True:
+            with START_STOP_LOCK:
+                if self.clean_up_left_to_worker:
+                    self.clean_up_left_to_worker = False
+                    self.clean_up()
+                if self.abort_finished.is_set():
+                    # Set the thread to killed so it never gets restarted by accident
+                    self.killed = True
+                    self.extracting = False
+                    self.reset_active()
+                    if self in ACTIVE_UNPACKERS:
+                        ACTIVE_UNPACKERS.remove(self)
+                    logging.debug("Closing DirectUnpack for %s", self.nzo.final_name)
+                    break
+            # Wait for the abort's clean-up
+            self.abort_finished.wait()
 
     def unpack_set(self) -> bool:
         """Extract the current set, pulling each volume in as it is assembled"""
@@ -218,8 +229,8 @@ class DirectUnpacker(threading.Thread):
             self.cancellation = cancellation
             self.extraction_finished.clear()
             self.extracting = True
+            password = self.nzo.correct_password or self.nzo.password or None
 
-        password = self.nzo.correct_password or self.nzo.password or None
         setname = self.cur_setname
         logging.info("DirectUnpacked volume %s for %s", self.cur_volume, setname)
         self.start_time = time.time()
@@ -238,7 +249,9 @@ class DirectUnpacker(threading.Thread):
                 )
         except Exception as error:
             self.unpack_time += time.time() - self.start_time
-            self.extraction_finished.set()
+            with START_STOP_LOCK:
+                self.abort_written = [os.fspath(path) for path in getattr(error, "written", None) or []]
+                self.extraction_finished.set()
             if not self.killed:
                 logging.info("Error in DirectUnpack of %s: %r", setname, error)
                 self.abort()
@@ -250,6 +263,7 @@ class DirectUnpacker(threading.Thread):
             self.extraction_finished.set()
             self.extracting = False
             if self.killed:
+                self.abort_written = written
                 return False
             self.success_sets[setname] = (self.volumes, written)
 
@@ -317,7 +331,7 @@ class DirectUnpacker(threading.Thread):
                 return
             logging.info("Aborting DirectUnpack for %s", self.cur_setname)
             self.killed = True
-            rarfile_nzf = self.rarfile_nzf
+            self.abort_finished.clear()
             if self.cancellation:
                 self.cancellation.cancel()
 
@@ -325,42 +339,50 @@ class DirectUnpacker(threading.Thread):
         with self.next_file_lock:
             self.next_file_lock.notify()
 
-        if threading.current_thread() is not self and not self.extraction_finished.wait(timeout=5):
-            logging.info("DirectUnpack for %s did not stop within 5 seconds", self.nzo.final_name)
+        extraction_stopped = threading.current_thread() is self or self.extraction_finished.wait(timeout=5)
 
         with START_STOP_LOCK:
-            # No new sets
-            self.next_sets = []
-            self.success_sets = {}
+            if not extraction_stopped and not self.extraction_finished.is_set():
+                logging.info("DirectUnpack for %s did not stop within 5 seconds", self.nzo.final_name)
+                self.clean_up_left_to_worker = True
+                return
+        self.clean_up()
 
-            # Remove files
-            if self.unpack_dir_info:
-                extraction_path, _, _, one_folder, _ = self.unpack_dir_info
-                # In case of flat-unpack we need to remove the files manually
-                if one_folder:
-                    try:
-                        with rars.RarFile(
-                            os.path.join(self.nzo.download_path, rarfile_nzf.filename),
-                            password=self.nzo.correct_password or self.nzo.password or None,
-                            first_volume_only=True,
-                        ) as rarfile:
-                            for info in rarfile.infolist():
-                                if not info.is_dir():
-                                    with suppress(FileNotFoundError):
-                                        remove_file(os.path.join(extraction_path, get_filename(info.filename)))
-                    except Exception:
-                        # The user will have to remove it themselves
-                        logging.info(
-                            "Failed to clean Direct Unpack after aborting %s", rarfile_nzf.filename, exc_info=True
-                        )
-                else:
-                    # We can just remove the whole path
-                    remove_all(extraction_path, recursive=True)
-                # Remove dir-info
-                self.unpack_dir_info = None
+    def clean_up(self):
+        """Delete what the aborted extraction wrote, once it has stopped writing"""
+        try:
+            with START_STOP_LOCK:
+                # No new sets
+                self.next_sets = []
+                success_sets = self.success_sets
+                self.success_sets = {}
 
-            # Reset settings
-            self.reset_active()
+                # Remove files
+                if self.unpack_dir_info:
+                    extraction_path, _, _, one_folder, _ = self.unpack_dir_info
+                    # In case of flat-unpack we need to remove the files manually
+                    if one_folder:
+                        paths = [path for _volumes, written in success_sets.values() for path in written]
+                        for path in paths + self.abort_written:
+                            if os.path.islink(path) or os.path.isfile(path):
+                                try:
+                                    remove_file(path)
+                                except OSError:
+                                    logging.info("Failed to remove %s after aborting", path, exc_info=True)
+                    else:
+                        # We can just remove the whole path
+                        try:
+                            remove_all(extraction_path, recursive=True)
+                        except OSError:
+                            logging.info("Failed to remove %s after aborting", extraction_path, exc_info=True)
+                    # Remove dir-info
+                    self.unpack_dir_info = None
+
+                # Reset settings
+                self.abort_written = []
+                self.reset_active()
+        finally:
+            self.abort_finished.set()
 
     def get_formatted_stats(self, include_time_left: bool = False) -> str:
         """Get percentage or number of rar's done"""
