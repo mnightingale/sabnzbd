@@ -21,11 +21,14 @@ tests.test_postproc- Tests of various functions in newspack, among which rar_ren
 
 import functools
 import os
+import random
 import re
 import shutil
+from typing import Optional
 from unittest import mock
 
 import pytest
+import rars
 
 import sabnzbd
 import sabnzbd.config
@@ -37,6 +40,80 @@ from sabnzbd.filesystem import clip_path, globber_full
 from sabnzbd.misc import sort_to_opts
 from sabnzbd.nzb import NzbObject
 from tests.testhelper import SAB_CACHE_DIR, SAB_DATA_DIR, create_file, make_mock_nzo
+
+
+def flip_byte(path: str, offset: int):
+    with open(path, "r+b") as file:
+        file.seek(offset)
+        byte = file.read(1)
+        file.seek(-1, os.SEEK_CUR)
+        file.write(bytes([byte[0] ^ 0xFF]))
+
+
+class TestRarCheck:
+    """RAR-based verification, repairing damaged volumes from their recovery record"""
+
+    PAYLOAD = random.Random(5).randbytes(150000)
+
+    @pytest.fixture
+    def nzo(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sabnzbd, "PostProcessor", mock.Mock(), raising=False)
+        return make_mock_nzo(final_name="show", download_path=str(tmp_path), pp_active=True)
+
+    def write_set(self, directory, recovery_percent: Optional[int] = 10, volume_size: Optional[int] = 40000):
+        builder = rars.RarBuilder(level=0, volume_size=volume_size, recovery_percent=recovery_percent)
+        builder.add_bytes(self.PAYLOAD, "show.mkv")
+        first = "show.part01.rar" if volume_size else "show.rar"
+        return [os.fspath(path) for path in builder.write(os.path.join(directory, first))]
+
+    def test_repairs_a_volume_from_its_recovery_record(self, tmp_path, nzo):
+        volumes = self.write_set(tmp_path)
+        flip_byte(volumes[2], 20000)
+
+        assert postproc.try_rar_check(nzo, list(volumes))
+
+        with rars.RarFile(volumes[0]) as rarfile:
+            assert rarfile.read("show.mkv") == self.PAYLOAD
+        assert sorted(os.listdir(tmp_path)) == sorted(os.path.basename(volume) for volume in volumes)
+
+    def test_repairs_a_first_volume_that_cannot_be_opened(self, tmp_path, nzo):
+        volumes = self.write_set(tmp_path)
+        flip_byte(volumes[0], 8)
+
+        assert postproc.try_rar_check(nzo, list(volumes))
+
+        with rars.RarFile(volumes[0]) as rarfile:
+            assert rarfile.read("show.mkv") == self.PAYLOAD
+
+    def test_aborted_verification_fails(self, tmp_path, nzo):
+        volumes = self.write_set(tmp_path)
+        nzo.pp_active = False
+
+        assert not postproc.try_rar_check(nzo, list(volumes))
+
+        assert nzo.fail_msg == "Post-processing was aborted"
+        assert sabnzbd.PostProcessor.rar_cancellation is None
+
+    def test_repairs_a_single_file_archive(self, tmp_path, nzo):
+        (path,) = self.write_set(tmp_path, volume_size=None)
+        flip_byte(path, 20000)
+
+        assert postproc.try_rar_check(nzo, [path])
+
+        with rars.RarFile(path) as rarfile:
+            assert rarfile.read("show.mkv") == self.PAYLOAD
+
+    def test_fails_when_the_volume_cannot_be_repaired(self, tmp_path, nzo):
+        volumes = self.write_set(tmp_path, recovery_percent=None)
+        flip_byte(volumes[2], 20000)
+        with open(volumes[2] + ".repaired", "wb") as file:
+            file.write(b"unrelated")
+
+        assert not postproc.try_rar_check(nzo, list(volumes))
+        assert nzo.fail_msg == "RAR files failed to verify"
+        assert sorted(os.listdir(tmp_path)) == sorted(
+            [os.path.basename(volume) for volume in volumes] + ["show.part03.rar.repaired"]
+        )
 
 
 @pytest.mark.usefixtures("clean_cache_dir")
@@ -882,7 +959,7 @@ class TestProcessJobMissingArticles:
         mocks["unpacker"].assert_not_called()
 
     def test_missing_articles_without_par2_with_rars_is_left_to_unpack(self):
-        # Unrar can rebuild damaged volumes from REV files
+        # A RAR recovery record can repair damaged volumes
         nzo = self._make_nzo(bytes_missing=1000, extrapars={}, unpack=True)
         mocks = self._process_job(nzo, rars=["test_job.rar"])
         mocks["unpacker"].assert_called_once()

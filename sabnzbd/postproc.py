@@ -27,6 +27,8 @@ import time
 import re
 import gc
 import queue
+import shutil
+import tempfile
 import rars
 from typing import Optional
 
@@ -488,7 +490,7 @@ def process_job(nzo: NzbObject) -> bool:
         if flag_repair and cfg.safe_postproc():
             all_ok = all_ok and not par_error
 
-        # Without par2 there is nothing to repair missing articles with, except unrar using REV files
+        # Without par2 there is nothing to repair missing articles with, except a RAR recovery record
         if all_ok and nzo.bytes_missing and not nzo.extrapars and cfg.safe_postproc():
             _, rars, _, _, _ = build_filelists(nzo.download_path, extra_dirs=nzo.sub_directories())
             if not (flag_unpack and rars):
@@ -1006,26 +1008,72 @@ def try_rar_check(nzo: NzbObject, rar_files: list[str]) -> bool:
         nzo.status = Status.VERIFYING
         nzo.set_unpack_info("Repair", T("Trying RAR-based verification"), setname)
         nzo.set_action_line(T("Trying RAR-based verification"), "...")
-        try:
-            # Will throw exception if something is wrong
-            with rars.RarFile(rar_files[0]) as zf:
-                zf.testrar()
-            # Success!
-            msg = T("RAR files verified successfully")
-            nzo.set_unpack_info("Repair", msg, setname)
-            logging.info(msg)
-            return True
-        except rars.PasswordRequired:
-            # Skip if it's encrypted
-            msg = T("[%s] RAR-based verification failed: %s") % (setname, T("Passworded"))
-            nzo.set_unpack_info("Repair", msg)
-            return True
-        except (rars.Error, OSError) as e:
-            nzo.fail_msg = T("RAR files failed to verify")
-            msg = T("[%s] RAR-based verification failed: %s") % (setname, e)
-            nzo.set_unpack_info("Repair", msg, setname)
-            logging.info(msg)
-            return False
+        repaired = set()
+        while True:
+            cancellation = rars.CancellationToken()
+            sabnzbd.PostProcessor.rar_cancellation = cancellation
+            if not nzo.pp_active:
+                cancellation.cancel()
+            try:
+                # Will throw exception if something is wrong
+                rars.RarFile(rar_files[0], cancellation=cancellation).testrar(cancellation=cancellation)
+                # Success!
+                msg = T("RAR files verified successfully")
+                nzo.set_unpack_info("Repair", msg, setname)
+                logging.info(msg)
+                return True
+            except rars.Cancelled:
+                nzo.fail_msg = T("Post-processing was aborted")
+                return False
+            except rars.PasswordRequired:
+                # Skip if it's encrypted
+                msg = T("[%s] RAR-based verification failed: %s") % (setname, T("Passworded"))
+                nzo.set_unpack_info("Repair", msg)
+                return True
+            except (rars.Error, OSError) as e:
+                # Try the damaged volume's recovery record, once per volume
+                volume = os.fspath(getattr(e, "path", None) or rar_files[0])
+                if isinstance(e, rars.BadRarFile) and volume not in repaired:
+                    repaired.add(volume)
+                    nzo.set_action_line(T("Repairing"), get_filename(volume))
+                    repaired_volume = None
+                    try:
+                        handle, repaired_volume = tempfile.mkstemp(suffix=".repair", dir=os.path.dirname(volume))
+                        os.close(handle)
+                        report = rars.repair(
+                            volume, output=repaired_volume, overwrite=True, cancellation=cancellation
+                        ).report
+                        # Replace the volume only while the job is active
+                        with POSTPROC_LOCK:
+                            if not nzo.pp_active:
+                                nzo.fail_msg = T("Post-processing was aborted")
+                                return False
+                            if report.data_repaired:
+                                shutil.copymode(volume, repaired_volume)
+                                os.replace(repaired_volume, volume)
+                                msg = T("[%s] Repaired %s using its recovery record") % (setname, get_filename(volume))
+                                nzo.set_unpack_info("Repair", msg, setname)
+                                logging.info(msg)
+                                continue
+                    except rars.Cancelled:
+                        nzo.fail_msg = T("Post-processing was aborted")
+                        return False
+                    except (rars.Error, OSError) as repair_error:
+                        logging.info("Could not repair %s: %s", volume, repair_error)
+                    finally:
+                        if repaired_volume and os.path.exists(repaired_volume):
+                            try:
+                                remove_file(repaired_volume)
+                            except OSError:
+                                logging.info("Could not remove %s", repaired_volume, exc_info=True)
+
+                nzo.fail_msg = T("RAR files failed to verify")
+                msg = T("[%s] RAR-based verification failed: %s") % (setname, e)
+                nzo.set_unpack_info("Repair", msg, setname)
+                logging.info(msg)
+                return False
+            finally:
+                sabnzbd.PostProcessor.rar_cancellation = None
     else:
         # No rar-files, so just continue
         return True
