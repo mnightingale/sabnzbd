@@ -77,8 +77,10 @@ class MappedSet:
 class MappedSets:
     """The RAR sets of a job that are extracted while it downloads"""
 
-    def __init__(self):
+    def __init__(self, setnames: dict[str, str]):
         self.lock = threading.Lock()
+        # The set of each file by the name it was posted with, by nzf_id
+        self.setnames = setnames
         # Sets decided on when their first file was written
         self.decided: set[str] = set()
         self.sets: dict[str, MappedSet] = {}
@@ -92,19 +94,20 @@ def find_sets(nzo: NzbObject):
     if not cfg.mapped_extraction() or not cfg.direct_write():
         return
     if rar_set_volumes([nzf.filename for nzf in nzo.files]):
-        nzo.mapped_sets = MappedSets()
+        nzo.mapped_sets = MappedSets(
+            {nzf.nzf_id: setname for nzf in nzo.files if (setname := analyze_rar_filename(nzf.filename)[0])}
+        )
 
 
 def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
-    """The mapped volume to write the file through, when its name places it in a mapped set"""
+    """The mapped volume to write the file through, when the name it was posted with places it in a mapped set"""
     if nzf.mapped_volume is not None:
         return nzf.mapped_volume
 
     nzo = nzf.nzo
     if not (mapped := nzo.mapped_sets) or nzf.type != "yenc":
         return None
-    setname, _ = analyze_rar_filename(nzf.filename)
-    if not setname:
+    if not (setname := mapped.setnames.get(nzf.nzf_id)):
         return None
 
     with mapped.lock:
