@@ -77,10 +77,10 @@ class MappedSet:
 class MappedSets:
     """The RAR sets of a job that are extracted while it downloads"""
 
-    def __init__(self, setnames: set[str]):
+    def __init__(self):
         self.lock = threading.Lock()
-        # Sets still to be mapped when their first file is written
-        self.setnames = setnames
+        # Sets decided on when their first file was written
+        self.decided: set[str] = set()
         self.sets: dict[str, MappedSet] = {}
         self.unpack_dir_info: Optional[tuple] = None
         # Sets whose members all verified, as (volumes, files) like Direct Unpack's
@@ -88,11 +88,11 @@ class MappedSets:
 
 
 def find_sets(nzo: NzbObject):
-    """Find the RAR sets of a new job from the names it was posted with"""
+    """Mark a new job for mapping when the names it was posted with are mostly RAR volumes"""
     if not cfg.mapped_extraction() or not cfg.direct_write():
         return
-    if total_volumes := rar_set_volumes([nzf.filename for nzf in nzo.files]):
-        nzo.mapped_sets = MappedSets(set(total_volumes))
+    if rar_set_volumes([nzf.filename for nzf in nzo.files]):
+        nzo.mapped_sets = MappedSets()
 
 
 def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
@@ -104,13 +104,15 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
     if not (mapped := nzo.mapped_sets) or nzf.type != "yenc":
         return None
     setname, _ = analyze_rar_filename(nzf.filename)
+    if not setname:
+        return None
 
     with mapped.lock:
         if not (mapped_set := mapped.sets.get(setname)):
-            if setname not in mapped.setnames:
+            if setname in mapped.decided:
                 return None
             # Decided once per set
-            mapped.setnames.discard(setname)
+            mapped.decided.add(setname)
             if not nzo.unpack or cfg.flat_unpack() or not cfg.mapped_extraction() or not cfg.direct_write():
                 return None
 

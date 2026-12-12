@@ -19,6 +19,7 @@
 tests.test_mappedextraction - RAR sets extracted while they download
 """
 
+import hashlib
 import os
 import random
 from types import SimpleNamespace
@@ -85,7 +86,13 @@ def tree(root: str) -> dict[str, bytes]:
 class Download:
     """A job of RAR volumes whose articles the assembler writes as the downloader hands them over"""
 
-    def __init__(self, tmp_path, volumes: dict[str, bytes], article_size: int = 3000):
+    def __init__(
+        self,
+        tmp_path,
+        volumes: dict[str, bytes],
+        article_size: int = 3000,
+        posted_names: Optional[dict[str, str]] = None,
+    ):
         self.volumes = volumes
         self.extraction_path = os.path.join(tmp_path, "complete", "_UNPACK_job")
         os.makedirs(self.extraction_path)
@@ -99,11 +106,14 @@ class Download:
             admin_path.return_value = os.path.join(tmp_path, "admin")
             os.mkdir(admin_path.return_value)
             for name, data in volumes.items():
-                nzf = NzbFile(self.nzo.avg_date, f'"{name}" yEnc (1/1)', [[None, None]], len(data), self.nzo)
+                posted_name = posted_names[name] if posted_names else name
+                nzf = NzbFile(self.nzo.avg_date, f'"{posted_name}" yEnc (1/1)', [[None, None]], len(data), self.nzo)
                 self.nzo.files.append(nzf)
                 self.nzo.files_table[nzf.nzf_id] = nzf
                 nzf.type = "yenc"
-                assert nzf.prepare_filepath()
+                # The par2 names each file by the md5 of its first 16 KiB
+                nzf.md5of16k = hashlib.md5(data[:16384]).digest()
+                self.nzo.md5of16k[nzf.md5of16k] = name
                 nzf.articles.clear()
                 nzf.decodetable.clear()
                 nzf.file_size = len(data)
@@ -119,8 +129,10 @@ class Download:
                     nzf.decodetable.append(article)
                     self.articles.append((article, piece))
 
-        # Found when the job is added
-        mappedextraction.find_sets(self.nzo)
+            # Found when the job is added
+            mappedextraction.find_sets(self.nzo)
+            for nzf in self.nzo.files:
+                assert nzf.prepare_filepath()
 
     @property
     def nzfs(self) -> list[NzbFile]:
@@ -213,6 +225,17 @@ class TestDuringDownload:
         download.finish_files()
 
         assert tree(download.extraction_path) == MEMBERS
+        assert os.listdir(download.nzo.download_path) == []
+
+    def test_a_set_posted_under_other_names_is_extracted_under_its_par2_names(self, tmp_path, expected):
+        volumes = build_set(os.path.join(tmp_path, "made"), MEMBERS)
+        posted_names = {name: name.replace("set.", "posted.") for name in volumes}
+        download = Download(tmp_path, volumes, posted_names=posted_names)
+
+        download.write(download.shuffled())
+        download.finish_files()
+
+        assert tree(download.extraction_path) == expected(download.volumes)
         assert os.listdir(download.nzo.download_path) == []
 
     def test_no_volume_file_is_allocated_near_its_size_while_it_downloads(self, tmp_path):
