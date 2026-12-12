@@ -177,7 +177,10 @@ class Assembler(Thread):
                 if stream and len(self.writers) >= ASSEMBLER_MAX_STREAM_WRITERS:
                     return None
 
-                writer = sabctools.FileWriter(nzf.filepath)
+                if (volume := sabnzbd.mappedextraction.volume_for(nzf)) is not None:
+                    writer = sabctools.FileWriter(target=volume)
+                else:
+                    writer = sabctools.FileWriter(nzf.filepath)
                 self.writers[nzf.nzf_id] = writer
 
             self.recent_writers[nzf.nzf_id] = writer
@@ -378,7 +381,11 @@ class Assembler(Thread):
                             nzf.remove_admin()
 
                             # Do rar-related processing
-                            if rars.is_rarfile(filepath):
+                            if nzf.mapped_volume is not None and sabnzbd.mappedextraction.file_done(nzo, nzf):
+                                # Gone once its set is extracted
+                                if os.path.exists(filepath):
+                                    self.check_encrypted_and_unwanted(nzo, nzf)
+                            elif rars.is_rarfile(filepath):
                                 # Check for encrypted files, unwanted extensions and add to direct unpack
                                 self.check_encrypted_and_unwanted(nzo, nzf)
                                 nzo.add_to_direct_unpacker(nzf)
@@ -665,15 +672,22 @@ class Assembler(Thread):
             if not (file_size := nzf.file_size):
                 return False
             if not nzf.preallocated:
-                set_permissions(nzf.filepath)
-                # Read from the handle, so it cannot disagree with the file being written
-                if writer.size < file_size:
+                if nzf.mapped_volume is not None:
+                    # Sized by rars, once
                     try:
-                        writer.preallocate(file_size)
-                    except sabctools.SparseUnsupported:
-                        logging.debug("Sparse call failed for %s", nzf.filepath)
-                        cfg.direct_write.set(False)
-                        return False
+                        nzf.mapped_volume.set_size(file_size)
+                    except ValueError:
+                        logging.info("Size of mapped volume %s was already set", nzf.filepath)
+                else:
+                    set_permissions(nzf.filepath)
+                    # Read from the handle, so it cannot disagree with the file being written
+                    if writer.size < file_size:
+                        try:
+                            writer.preallocate(file_size)
+                        except sabctools.SparseUnsupported:
+                            logging.debug("Sparse call failed for %s", nzf.filepath)
+                            cfg.direct_write.set(False)
+                            return False
                 # Only once the file is sized, article_sink reads this without the lock
                 nzf.preallocated = True
             return True

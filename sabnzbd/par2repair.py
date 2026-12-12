@@ -81,6 +81,13 @@ class RepairSession:
         else:
             candidates = globber_full(basepath, self.setname + "*")
         claimed = _other_sets_files(self.nzo, self.setname)
+        # Mapped volumes are read through storage
+        mapped = {
+            os.path.normpath(nzf.filename): nzf.mapped_volume
+            for nzf in self.nzo.finished_files
+            if nzf.mapped_volume is not None
+        }
+        claimed |= {os.path.normcase(os.path.join(self.nzo.download_path, name)) for name in mapped}
         extrafiles = [
             path
             for path in candidates
@@ -98,6 +105,7 @@ class RepairSession:
             memory_limit=memory_limit(),
             threads=threads,
             file_threads=cfg.par2_file_threads(),
+            storage=(lambda name: mapped.get(os.path.normpath(correct_unknown_encoding(name)))) if mapped else None,
         )
         self.repairer.progress_callback = self._on_progress
         self.repairer.file_done_callback = self._on_file_done
@@ -159,7 +167,7 @@ class RepairSession:
         """Cut the files this job downloaded back to the size the par2 set records"""
         for entry, nzf in _downloaded_files(self.nzo, self.repairer.files):
             path = entry["target"]
-            if not os.path.isfile(path):
+            if nzf.mapped_volume is not None or not os.path.isfile(path):
                 continue
             size, wanted = os.path.getsize(path), entry["size"]
             if size <= wanted:
@@ -463,10 +471,14 @@ def _blocks_from_articles(
     if not nzf.direct_written or not checksums or len(checksums) != blockcount:
         return None
 
-    try:
-        filesize = os.path.getsize(target)
-    except OSError:
-        return None
+    if nzf.mapped_volume is not None:
+        # Sized by rars, its volume file is sparse or already gone
+        filesize = nzf.mapped_volume.size
+    else:
+        try:
+            filesize = os.path.getsize(target)
+        except OSError:
+            return None
 
     # failed is set when an article failed its yEnc check or never arrived. One reloaded
     # on a retry is on disk with no crc32 and says nothing about its blocks
@@ -532,7 +544,7 @@ def _blocks_from_articles(
                 blocks.append(None)
 
     # Nothing is taken on trust that is not yet on the disk
-    if any(blocks):
+    if any(blocks) and nzf.mapped_volume is None:
         try:
             with open(target, "rb+") as handle:
                 os.fsync(handle.fileno())

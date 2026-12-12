@@ -291,6 +291,13 @@ def unpacker(
     force_rerun = False
     newfiles = []
     error = None
+
+    # Sets extracted while they downloaded, whose volume files are already gone
+    if depth == 1 and nzo.mapped_sets:
+        with nzo.mapped_sets.lock:
+            for _volumes, files in nzo.mapped_sets.finished.values():
+                newfiles.extend(files)
+            nzo.mapped_sets.finished = {}
     new_joins = new_ts = None
 
     if cfg.enable_filejoin():
@@ -1271,11 +1278,12 @@ def quick_check_set(setname: str, nzo: NzbObject) -> bool:
             if file == nzf.filename:
                 found = True
                 found_paths.add(nzf.filepath)
-                if (
-                    nzf.crc32 is not None
-                    and nzf.crc32 == par2info.filehash
-                    and is_size(nzf.filepath, par2info.filesize)
-                ):
+                if nzf.mapped_volume is not None:
+                    # Sized by rars, its volume file is sparse or already gone
+                    right_size = nzf.mapped_volume.size == par2info.filesize
+                else:
+                    right_size = is_size(nzf.filepath, par2info.filesize)
+                if nzf.crc32 is not None and nzf.crc32 == par2info.filehash and right_size:
                     logging.debug("Quick-check of file %s OK", file)
                     result &= True
                 elif file_to_ignore:

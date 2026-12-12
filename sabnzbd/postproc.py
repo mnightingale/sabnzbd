@@ -469,6 +469,9 @@ def process_job(nzo: NzbObject) -> bool:
         # DirectUnpacker is reading from the download folder, so it has to be done first
         wait_for_direct_unpacker(nzo)
 
+        # Sets extracted while downloading get nothing more, and say which members need repair
+        sabnzbd.mappedextraction.finish(nzo)
+
         # Par processing, if enabled
         if all_ok and flag_repair:
             par_error, re_add = parring(nzo)
@@ -514,6 +517,14 @@ def process_job(nzo: NzbObject) -> bool:
                     one_folder,
                     marker_file,
                 ) = nzo.direct_unpacker.unpack_dir_info
+            elif nzo.mapped_sets and nzo.mapped_sets.unpack_dir_info:
+                (
+                    tmp_workdir_complete,
+                    workdir_complete,
+                    file_sorter,
+                    one_folder,
+                    marker_file,
+                ) = nzo.mapped_sets.unpack_dir_info
             else:
                 # Generate extraction path
                 tmp_workdir_complete, workdir_complete, file_sorter, one_folder, marker_file = prepare_extraction_path(
