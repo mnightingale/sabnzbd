@@ -701,7 +701,9 @@ class TestPar2RepairResume:
             article.crc32 = None if failed else zlib.crc32(original[begin : begin + 32])
             article.block_size = article.block_crcs = None
             articles.append(article)
-        nzf = mock.Mock(filename="unsolvable.bin", direct_written=True, decodetable=articles, crc32=None)
+        nzf = mock.Mock(
+            filename="unsolvable.bin", direct_written=True, decodetable=articles, crc32=None, mapped_volume=None
+        )
 
         nzo = self._make_nzo(temp_test_dir)
         nzo.extrapars = {"unsolvable": []}

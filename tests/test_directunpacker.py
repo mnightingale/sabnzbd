@@ -86,8 +86,7 @@ class Job:
                 }
             ),
         )
-        self.nzo.extraction_info = (self.extraction_path, self.extraction_path, None, flat_unpack, None)
-        monkeypatch.setattr(directunpacker, "prepare_extraction_path", lambda nzo: nzo.extraction_info)
+        self.nzo.unpack_dir_info = (self.extraction_path, self.extraction_path, None, flat_unpack, None)
         monkeypatch.setattr(directunpacker, "ACTIVE_UNPACKERS", [])
         self.unpacker = directunpacker.DirectUnpacker(self.nzo)
 

@@ -304,6 +304,10 @@ class NzbObject(TryList):
         self.meta = {}
         self.servercount: dict[str, int] = {}  # Dict to keep bytes per server
         self.direct_unpacker: Optional[sabnzbd.directunpacker.DirectUnpacker] = None  # The DirectUnpacker instance
+        # The folder the job is extracted to, from prepare_extraction_path
+        self.unpack_dir_info: Optional[tuple] = None
+        # RAR sets extracted while they download
+        self.mapped_sets: Optional[sabnzbd.mappedextraction.MappedSets] = None
         # Live par2 repair sessions per set name, not saved
         self.par2_sessions: dict[str, sabnzbd.par2repair.RepairSession] = {}
         self.rar_cancellation: Optional[rars.CancellationToken] = None
@@ -572,6 +576,9 @@ class NzbObject(TryList):
 
         # Sort the files in the queue
         self.sort_nzfs()
+
+        if not reuse:
+            sabnzbd.mappedextraction.find_sets(self)
 
         # Copy known meta fields to nzo_info, if not already set
         for kw in NZO_INFO_FROM_META:
@@ -1185,6 +1192,8 @@ class NzbObject(TryList):
         """Report status of current Direct Unpack, if one is active"""
         if self.direct_unpacker and self.direct_unpacker.cancellation:
             return self.direct_unpacker.get_formatted_stats()
+        if self.mapped_sets:
+            return sabnzbd.mappedextraction.progress(self)
 
     @property
     def pp_or_finished(self):
@@ -1982,6 +1991,8 @@ class NzbObject(TryList):
         self.url_tries = 0
         self.to_be_removed = False
         self.direct_unpacker = None
+        self.unpack_dir_info = None
+        self.mapped_sets = None
         self.par2_sessions = {}
         self.rar_cancellation = None
         self.par2_rewritten = set()

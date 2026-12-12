@@ -978,6 +978,7 @@ SPECIAL_BOOL_LIST = (
     "direct_write",
     "direct_decode",
     "par2_quick_verify",
+    "mapped_extraction",
 )
 SPECIAL_VALUE_LIST = (
     "downloader_sleep_time",

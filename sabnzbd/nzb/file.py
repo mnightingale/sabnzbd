@@ -27,6 +27,7 @@ import threading
 from operator import attrgetter
 from typing import Optional, Any
 
+import rars
 import sabctools
 from sabnzbd.nzb.article import TryList, Article
 from sabnzbd.downloader import Server
@@ -80,7 +81,15 @@ class NzbFile(TryList):
     """Representation of one file consisting of multiple articles"""
 
     # Pre-define attributes to save memory
-    __slots__ = (*NzbFileSaver, "lock", "file_lock", "assembler_next_index", "preallocated", "article_count")
+    __slots__ = (
+        *NzbFileSaver,
+        "lock",
+        "file_lock",
+        "assembler_next_index",
+        "preallocated",
+        "article_count",
+        "mapped_volume",
+    )
 
     def __init__(self, date, subject, raw_article_db, file_bytes, nzo):
         """Setup object"""
@@ -88,6 +97,7 @@ class NzbFile(TryList):
         self.lock: threading.RLock = threading.RLock()
         self.file_lock: threading.RLock = threading.RLock()
         self.preallocated: bool = False
+        self.mapped_volume: Optional[rars.MappedVolume] = None
 
         self.date: datetime.datetime = date
         self.type: Optional[str] = None
@@ -451,6 +461,7 @@ class NzbFile(TryList):
         self.article_count = None
         if self.import_finished:
             self.article_count = len(self.decodetable)
+        self.mapped_volume = None
         if isinstance(self.articles, list):
             # Converted from list to dict
             self.articles = {x: x for x in self.articles}

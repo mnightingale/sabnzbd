@@ -1064,7 +1064,9 @@ class TestWriterCache:
         nzf.nzf_id = name
         nzf.filepath = str(tmp_path / name)
         nzf.deleted = False
+        nzf.mapped_volume = None
         nzf.nzo.removed_from_queue = False
+        nzf.nzo.mapped_sets = None
         return nzf
 
     def test_the_same_handle_is_reused(self, assembler, tmp_path):
@@ -1208,7 +1210,9 @@ class TestWriterCache:
     ):
         nzf = self.make_nzf(tmp_path, "failed")
         nzf.is_par2 = is_par2
-        nzf.nzo = mock.Mock(lock=threading.RLock(), bytes_missing=0, pp_or_finished=finished, removed_from_queue=False)
+        nzf.nzo = mock.Mock(
+            lock=threading.RLock(), bytes_missing=0, pp_or_finished=finished, removed_from_queue=False, mapped_sets=None
+        )
         writer = mock.Mock()
         writer.flush.side_effect = OSError(errno.EIO, "Input/output error", nzf.filepath)
         writer.failed_ranges.return_value = [(150, 100), (400, 50)]

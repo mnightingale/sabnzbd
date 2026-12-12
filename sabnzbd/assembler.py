@@ -182,7 +182,10 @@ class Assembler(Thread):
                 if stream and len(self.writers) >= ASSEMBLER_MAX_STREAM_WRITERS:
                     return None
 
-                writer = sabctools.FileWriter(nzf.filepath)
+                if (volume := sabnzbd.mappedextraction.volume_for(nzf)) is not None:
+                    writer = sabctools.FileWriter(target=volume)
+                else:
+                    writer = sabctools.FileWriter(nzf.filepath)
                 self.writers[nzf.nzf_id] = writer
 
             self.recent_writers[nzf.nzf_id] = writer
@@ -237,6 +240,10 @@ class Assembler(Thread):
                 if self.writers.get(nzf.nzf_id) is writer:
                     self.writers.pop(nzf.nzf_id)
 
+        # Its journal is opened again by a repair
+        if (volume := nzf.mapped_volume) is not None:
+            volume.close()
+
     def close_all_writers(self) -> None:
         """Release every open handle, on shutdown"""
         with self.writers_lock:
@@ -264,7 +271,8 @@ class Assembler(Thread):
         ready_bytes = self.file_ready_bytes(nzf)
 
         article_has_first_part = bool(article and article.lowest_partnum)
-        if article_has_first_part:
+        # The headers of a mapped volume place the rest of it, so its first article does not wait
+        if article_has_first_part and not nzo.mapped_sets:
             self.queued_next_time[nzf.nzf_id] = time.monotonic() + ASSEMBLER_WRITE_INTERVAL
 
         if not self.should_queue_nzf(
@@ -414,7 +422,11 @@ class Assembler(Thread):
                             nzf.remove_admin()
 
                             # Do rar-related processing
-                            if rars.is_rarfile(filepath):
+                            if nzf.mapped_volume is not None and sabnzbd.mappedextraction.file_done(nzo, nzf):
+                                # Gone once its set is extracted
+                                if os.path.exists(filepath):
+                                    self.check_encrypted_and_unwanted(nzo, nzf)
+                            elif rars.is_rarfile(filepath):
                                 # Check for encrypted files, unwanted extensions and add to direct unpack
                                 self.check_encrypted_and_unwanted(nzo, nzf)
                                 nzo.add_to_direct_unpacker(nzf)
@@ -704,14 +716,21 @@ class Assembler(Thread):
             if not (file_size := nzf.file_size):
                 return False
             if not nzf.preallocated:
-                set_permissions(nzf.filepath)
-                # Read from the handle, so it cannot disagree with the file being written
-                if writer.size < file_size:
+                if nzf.mapped_volume is not None:
+                    # Sized by rars, once
                     try:
-                        writer.preallocate(file_size)
-                    except sabctools.SparseUnsupported:
-                        logging.debug("Sparse call failed for %s", nzf.filepath)
-                        return False
+                        nzf.mapped_volume.set_size(file_size)
+                    except ValueError:
+                        logging.info("Size of mapped volume %s was already set", nzf.filepath)
+                else:
+                    set_permissions(nzf.filepath)
+                    # Read from the handle, so it cannot disagree with the file being written
+                    if writer.size < file_size:
+                        try:
+                            writer.preallocate(file_size)
+                        except sabctools.SparseUnsupported:
+                            logging.debug("Sparse call failed for %s", nzf.filepath)
+                            return False
                 # Only once the file is sized, article_sink reads this without the lock
                 nzf.preallocated = True
             return True

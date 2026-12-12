@@ -60,7 +60,6 @@ class DirectUnpacker(threading.Thread):
         self.killed: bool = False
         self.next_file_lock = threading.Condition(threading.RLock())
 
-        self.unpack_dir_info = None
         self.rarfile_nzf: Optional[NzbFile] = None
         self.cur_setname: Optional[str] = None
         self.cur_volume: int = 0
@@ -101,22 +100,10 @@ class DirectUnpacker(threading.Thread):
     def set_volumes_for_nzo(self):
         """Loop over all files to detect the names"""
         logging.debug("Parsing setname and volume information for %s" % self.nzo.final_name)
-        none_counter = 0
-        found_counter = 0
-        for nzf in self.nzo.files + self.nzo.finished_files:
+        nzfs = self.nzo.files + self.nzo.finished_files
+        for nzf in nzfs:
             nzf.setname, nzf.vol = analyze_rar_filename(nzf.filename)
-            # We matched?
-            if nzf.setname:
-                found_counter += 1
-                if nzf.setname not in self.total_volumes:
-                    self.total_volumes[nzf.setname] = 0
-                self.total_volumes[nzf.setname] = max(self.total_volumes[nzf.setname], nzf.vol)
-            else:
-                none_counter += 1
-
-        # Too much not found? Obfuscated, ignore results
-        if none_counter > found_counter:
-            self.total_volumes = {}
+        self.total_volumes = rar_set_volumes([nzf.filename for nzf in nzfs])
 
     @synchronized(START_STOP_LOCK)
     def add(self, nzf: NzbFile):
@@ -192,16 +179,14 @@ class DirectUnpacker(threading.Thread):
         with START_STOP_LOCK:
             if self.killed:
                 return False
-            if not self.unpack_dir_info:
-                try:
-                    self.unpack_dir_info = prepare_extraction_path(self.nzo)
-                except Exception:
-                    self.abort()
-                    return False
+            try:
+                extraction_path, _, _, one_folder, _ = prepare_extraction_path(self.nzo)
+            except Exception:
+                self.abort()
+                return False
             self.rarfile_nzf = self.have_next_volume()
             if not self.rarfile_nzf:
                 return False
-            extraction_path, _, _, one_folder, _ = self.unpack_dir_info
             first_volume = os.path.join(self.nzo.download_path, self.rarfile_nzf.filename)
             self.volumes = [first_volume]
             self.cur_volume = 1
@@ -329,10 +314,11 @@ class DirectUnpacker(threading.Thread):
         self.success_sets = {}
 
         # Remove files
-        if self.unpack_dir_info:
-            extraction_path, _, _, one_folder, _ = self.unpack_dir_info
-            # In case of flat-unpack we need to remove the files manually
-            if one_folder:
+        if self.nzo.unpack_dir_info:
+            extraction_path, _, _, one_folder, _ = self.nzo.unpack_dir_info
+            # In case of flat-unpack, or a folder shared with mapped extraction,
+            # we need to remove the files manually
+            if one_folder or self.nzo.mapped_sets:
                 for path in written:
                     if os.path.islink(path) or os.path.isfile(path):
                         try:
@@ -345,8 +331,9 @@ class DirectUnpacker(threading.Thread):
                     remove_all(extraction_path, recursive=True)
                 except OSError:
                     logging.info("Failed to remove %s after aborting", extraction_path, exc_info=True)
-            # Remove dir-info
-            self.unpack_dir_info = None
+            # Remove dir-info, unless mapped sets are extracted there
+            if not (self.nzo.mapped_sets and self.nzo.mapped_sets.sets):
+                self.nzo.unpack_dir_info = None
 
         # Reset settings
         self.reset_active()
@@ -382,6 +369,23 @@ def analyze_rar_filename(filename):
         if filename.endswith(".rar"):
             return get_basename(filename), 1
     return None, None
+
+
+def rar_set_volumes(filenames: list[str]) -> dict[str, int]:
+    """The highest volume number of each RAR set the names make up, none when
+    more of the names are not RAR volumes than are, as for an obfuscated job"""
+    total_volumes = {}
+    none_counter = 0
+    for filename in filenames:
+        setname, vol = analyze_rar_filename(filename)
+        if setname:
+            total_volumes[setname] = max(total_volumes.get(setname, 0), vol)
+        else:
+            none_counter += 1
+
+    if none_counter > len(filenames) - none_counter:
+        return {}
+    return total_volumes
 
 
 def abort_all():
