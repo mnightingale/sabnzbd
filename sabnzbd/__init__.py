@@ -102,6 +102,7 @@ import sabnzbd.api
 import sabnzbd.interface
 import sabnzbd.zconfig
 import sabnzbd.directunpacker as directunpacker
+import sabnzbd.mappedextraction
 import sabnzbd.dirscanner
 import sabnzbd.urlgrabber
 import sabnzbd.nzbqueue

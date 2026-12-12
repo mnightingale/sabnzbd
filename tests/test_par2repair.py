@@ -86,6 +86,7 @@ class FakeNzf:
     def __init__(self, articles, direct_written=True):
         self.decodetable = articles
         self.direct_written = direct_written
+        self.mapped_volume = None
         self.crc32 = 0
         for article in articles:
             if article.crc32 is None or article.data_size is None:
@@ -514,7 +515,11 @@ class TestPar2FileSizes:
     def resize(tmp_path, size, wanted, data_end, downloaded=True):
         path = tmp_path / "test.rar"
         path.write_bytes(b"x" * size)
-        nzf = mock.Mock(filename="test.rar", decodetable=[mock.Mock(on_disk=True, data_begin=0, data_size=data_end)])
+        nzf = mock.Mock(
+            filename="test.rar",
+            mapped_volume=None,
+            decodetable=[mock.Mock(on_disk=True, data_begin=0, data_size=data_end)],
+        )
         session = RepairSession(
             make_mock_nzo(download_path=str(tmp_path), finished_files=[nzf] if downloaded else []),
             "test",

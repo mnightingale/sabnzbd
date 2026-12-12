@@ -27,6 +27,7 @@ import threading
 from operator import attrgetter
 from typing import Optional, Any
 
+import rars
 import sabctools
 import sabnzbd
 from sabnzbd.nzb.article import TryList, Article
@@ -80,7 +81,15 @@ class NzbFile(TryList):
     """Representation of one file consisting of multiple articles"""
 
     # Pre-define attributes to save memory
-    __slots__ = (*NzbFileSaver, "lock", "file_lock", "assembler_next_index", "preallocated", "failed_writes")
+    __slots__ = (
+        *NzbFileSaver,
+        "lock",
+        "file_lock",
+        "assembler_next_index",
+        "preallocated",
+        "failed_writes",
+        "mapped_volume",
+    )
 
     def __init__(self, date, subject, raw_article_db, file_bytes, nzo):
         """Setup object"""
@@ -90,6 +99,7 @@ class NzbFile(TryList):
         self.preallocated: bool = False
         # Ranges of streamed writes that failed, for articles that finish after they were recorded
         self.failed_writes: list[tuple[int, int]] = []
+        self.mapped_volume: Optional[rars.MappedVolume] = None
 
         self.date: datetime.datetime = date
         self.type: Optional[str] = None
@@ -455,6 +465,7 @@ class NzbFile(TryList):
         self.assembler_next_index = 0
         self.preallocated = False
         self.failed_writes = []
+        self.mapped_volume = None
         if isinstance(self.articles, list):
             # Converted from list to dict
             self.articles = {x: x for x in self.articles}

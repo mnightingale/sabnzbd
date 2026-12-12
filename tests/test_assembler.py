@@ -1079,6 +1079,7 @@ class TestWriterCache:
         nzf.nzf_id = name
         nzf.filepath = str(tmp_path / name)
         nzf.deleted = False
+        nzf.mapped_volume = None
         nzf.nzo.removed_from_queue = False
         return nzf
 
