@@ -92,6 +92,7 @@ class Download:
         volumes: dict[str, bytes],
         article_size: int = 3000,
         posted_names: Optional[dict[str, str]] = None,
+        named_late: frozenset[str] = frozenset(),
     ):
         self.volumes = volumes
         self.extraction_path = os.path.join(tmp_path, "complete", "_UNPACK_job")
@@ -111,9 +112,10 @@ class Download:
                 self.nzo.files.append(nzf)
                 self.nzo.files_table[nzf.nzf_id] = nzf
                 nzf.type = "yenc"
-                # The par2 names each file by the md5 of its first 16 KiB
+                # The par2 names each file by the md5 of its first 16 KiB, those named late once written
                 nzf.md5of16k = hashlib.md5(data[:16384]).digest()
-                self.nzo.md5of16k[nzf.md5of16k] = name
+                if name not in named_late:
+                    self.nzo.md5of16k[nzf.md5of16k] = name
                 nzf.articles.clear()
                 nzf.decodetable.clear()
                 nzf.file_size = len(data)
@@ -227,10 +229,10 @@ class TestDuringDownload:
         assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == []
 
-    def test_a_set_posted_under_other_names_is_extracted_under_its_par2_names(self, tmp_path, expected):
+    def test_a_set_the_par2_renames_once_its_first_volume_is_written_is_extracted_as_one(self, tmp_path, expected):
         volumes = build_set(os.path.join(tmp_path, "made"), MEMBERS)
         posted_names = {name: name.replace("set.", "posted.") for name in volumes}
-        download = Download(tmp_path, volumes, posted_names=posted_names)
+        download = Download(tmp_path, volumes, posted_names=posted_names, named_late=frozenset(["set.part01.rar"]))
 
         download.write(download.shuffled())
         download.finish_files()
