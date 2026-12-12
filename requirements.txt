@@ -2,7 +2,7 @@
 # All sub-dependencies are listed in order to prevent any supply-chain attacks
 # Installation can (and should) be performed with "--no-deps" parameter
 apprise==2.3.0
-sabctools==10.5.0
+sabctools @ git+https://github.com/mnightingale/sabctools.git@0c6609589173ed61bc56e2002c677076ff700ffe
 CT3==3.4.0.post5
 cffi==2.1.1
 pycparser==3.12
@@ -19,7 +19,7 @@ guessit==4.5.5
 babelfish==0.6.1
 rebulk==6.0.3
 hachoir==3.4.0
-rars==0.13.4
+rars @ git+https://github.com/bitplane/rars.git@874a9b5f461c81238754318feddf042851013e3d
 
 # starlette/uvicorn
 starlette==1.10.0
