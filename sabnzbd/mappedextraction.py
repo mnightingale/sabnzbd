@@ -37,9 +37,9 @@ from sabnzbd.postproc import prepare_extraction_path
 class MappedSet:
     """One RAR set whose volumes are written through the mapped volumes of a rars.MappedExtraction"""
 
-    def __init__(self, setname: str, directory: str):
+    def __init__(self, setname: str, directory: str, password: Optional[str]):
         self.setname = setname
-        self.extraction = rars.MappedExtraction(directory)
+        self.extraction = rars.MappedExtraction(directory, password=password)
         self.nzfs: list[NzbFile] = []
         self.start = time.time()
         self.verified = 0
@@ -128,7 +128,9 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
                 return None
 
             logging.info("Mapping RAR set %s of %s into %s", setname, nzo.final_name, directory)
-            mapped_set = mapped.sets[setname] = MappedSet(setname, directory)
+            mapped_set = mapped.sets[setname] = MappedSet(
+                setname, directory, nzo.correct_password or nzo.password or None
+            )
 
         nzf.mapped_volume = mapped_set.extraction.volume(nzf.filepath, size=nzf.file_size)
         if nzf.file_size:

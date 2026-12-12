@@ -22,6 +22,7 @@ tests.test_mappedextraction - RAR sets extracted while they download
 import os
 import random
 from types import SimpleNamespace
+from typing import Optional
 from unittest import mock
 from zlib import crc32
 
@@ -47,9 +48,18 @@ MEMBERS = {
 }
 
 
-def build_set(directory: str, members: dict[str, bytes], level: int = 0, volume_size: int = 16384) -> dict[str, bytes]:
+def build_set(
+    directory: str,
+    members: dict[str, bytes],
+    level: int = 0,
+    volume_size: int = 16384,
+    password: Optional[str] = None,
+    encrypt_headers: bool = False,
+) -> dict[str, bytes]:
     """The volumes of a RAR set by file name"""
-    builder = rars.RarBuilder(version="rar50", level=level, volume_size=volume_size)
+    builder = rars.RarBuilder(
+        version="rar50", level=level, volume_size=volume_size, password=password, encrypt_headers=encrypt_headers
+    )
     for name, data in members.items():
         builder.add_bytes(data, name)
     os.makedirs(directory, exist_ok=True)
@@ -191,6 +201,18 @@ class TestDuringDownload:
         download.finish_files()
 
         assert tree(download.extraction_path) == expected(download.volumes)
+        assert os.listdir(download.nzo.download_path) == []
+
+    @pytest.mark.parametrize("encrypt_headers", [False, True])
+    def test_an_encrypted_stored_set_is_extracted_with_the_job_password(self, tmp_path, encrypt_headers):
+        volumes = build_set(os.path.join(tmp_path, "made"), MEMBERS, password="secret", encrypt_headers=encrypt_headers)
+        download = Download(tmp_path, volumes)
+        download.nzo.password = "secret"
+
+        download.write(download.shuffled())
+        download.finish_files()
+
+        assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == []
 
     def test_no_volume_file_is_allocated_near_its_size_while_it_downloads(self, tmp_path):
