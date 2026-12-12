@@ -152,6 +152,8 @@ class Download:
         """The assembler's final pass over each file once all its articles are in"""
         for nzf in self.nzfs:
             Assembler.assemble(self.nzo, nzf, file_done=True, allow_non_contiguous=False, direct_write=True)
+            if nzf.mapped_volume is not None:
+                mappedextraction.file_done(self.nzo, nzf)
             self.nzo.finished_files.append(nzf)
 
     def shuffled(self, seed: int = 7) -> list[tuple[Article, bytes]]:
