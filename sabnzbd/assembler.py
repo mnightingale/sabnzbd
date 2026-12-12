@@ -112,7 +112,8 @@ class Assembler(Thread):
             return
 
         article_has_first_part = bool(article and article.lowest_partnum)
-        if article_has_first_part:
+        # The first article of a mapped volume is written right away
+        if article_has_first_part and not nzo.mapped_sets:
             nzf.next_assemble = time.monotonic() + ASSEMBLER_WRITE_INTERVAL
 
         if not self.should_queue_nzf(
@@ -259,7 +260,11 @@ class Assembler(Thread):
                             logging.info("Decoding finished %s", filepath)
 
                             # Do rar-related processing
-                            if rars.is_rarfile(filepath):
+                            if nzf.mapped_volume is not None and sabnzbd.mappedextraction.file_done(nzo, nzf):
+                                # Gone once its set is extracted
+                                if os.path.exists(filepath):
+                                    self.check_encrypted_and_unwanted(nzo, nzf)
+                            elif rars.is_rarfile(filepath):
                                 # Check for encrypted files, unwanted extensions and add to direct unpack
                                 self.check_encrypted_and_unwanted(nzo, nzf)
                                 nzo.add_to_direct_unpacker(nzf)
@@ -548,14 +553,21 @@ class Assembler(Thread):
             if not (file_size := nzf.file_size):
                 return False
             if not nzf.preallocated:
-                set_permissions(nzf.filepath)
-                # Read from the handle, so it cannot disagree with the file being written
-                if writer.size < file_size:
+                if nzf.mapped_volume is not None:
+                    # Sized by rars, once
                     try:
-                        writer.preallocate(file_size)
-                    except sabctools.SparseUnsupported:
-                        logging.debug("Sparse call failed for %s", nzf.filepath)
-                        return False
+                        nzf.mapped_volume.set_size(file_size)
+                    except ValueError:
+                        logging.info("Size of mapped volume %s was already set", nzf.filepath)
+                else:
+                    set_permissions(nzf.filepath)
+                    # Read from the handle, so it cannot disagree with the file being written
+                    if writer.size < file_size:
+                        try:
+                            writer.preallocate(file_size)
+                        except sabctools.SparseUnsupported:
+                            logging.debug("Sparse call failed for %s", nzf.filepath)
+                            return False
                 # Only once the file is sized, article_sink reads this without the lock
                 nzf.preallocated = True
             return True

@@ -41,7 +41,7 @@ from sabnzbd.newsunpack import (
     rar_sort,
     is_sfv_file,
 )
-from threading import Thread, Event, RLock
+from threading import Thread, Event, Lock, RLock
 from sabnzbd.misc import (
     on_cleanup_list,
     is_sample,
@@ -104,6 +104,7 @@ import sabnzbd.deobfuscate_filenames as deobfuscate
 
 MAX_FAST_JOB_COUNT = 3
 POSTPROC_LOCK = RLock()
+EXTRACTION_PATH_LOCK = Lock()
 
 
 class PostProcessor(Thread):
@@ -426,7 +427,7 @@ def process_job(nzo: NzbObject) -> bool:
 
     try:
         # If no files are present (except __admin__), fail the job
-        if all_ok and len(globber(nzo.download_path)) < 2:
+        if all_ok and len(globber(nzo.download_path)) < 2 and not (nzo.mapped_sets and nzo.mapped_sets.sets):
             if nzo.precheck:
                 _, ratio = nzo.check_availability_ratio()
                 emsg = T("Download might fail, only %s of required %s available") % (ratio, cfg.req_completion_rate())
@@ -464,6 +465,9 @@ def process_job(nzo: NzbObject) -> bool:
         if nzo.direct_unpacker:
             nzo.direct_unpacker.wait()
 
+        # Mapped sets get nothing more, and say which members need repair
+        sabnzbd.mappedextraction.finish(nzo)
+
         # Par processing, if enabled
         if all_ok and flag_repair:
             par_error, re_add = parring(nzo)
@@ -487,7 +491,7 @@ def process_job(nzo: NzbObject) -> bool:
         # Without par2 there is nothing to repair missing articles with, RAR sets are left to unpack
         if all_ok and nzo.bytes_missing and not nzo.extrapars and cfg.safe_postproc():
             _, rars, _, _, _ = build_filelists(nzo.download_path, extra_dirs=nzo.sub_directories())
-            if not (flag_unpack and rars):
+            if not (flag_unpack and (rars or (nzo.mapped_sets and nzo.mapped_sets.sets))):
                 emsg = T("Download failed - Not on your server(s)") + " - https://sabnzbd.org/not-complete"
                 nzo.fail_msg = emsg
                 nzo.set_unpack_info("Download", emsg)
@@ -502,7 +506,7 @@ def process_job(nzo: NzbObject) -> bool:
             if nzo.direct_unpacker:
                 nzo.direct_unpacker.take_over()
 
-            # Generate extraction path, or use the one made by Direct Unpack
+            # Generate extraction path, or use the one made while downloading
             tmp_workdir_complete, workdir_complete, file_sorter, one_folder, marker_file = prepare_extraction_path(nzo)
 
             # Run Stage 2: Unpack
@@ -799,10 +803,11 @@ def get_complete_directory(nzo: NzbObject) -> tuple[str, Sorter, bool]:
     return complete_dir, file_sorter, create_job_dir
 
 
+@synchronized(EXTRACTION_PATH_LOCK)
 def prepare_extraction_path(nzo: NzbObject) -> tuple[str, str, Sorter, bool, Optional[str]]:
     """Based on the information that we have, generate
     the extraction path and create the directory, once per job.
-    Separated so it can be called from DirectUnpacker
+    Separated so it can be called from DirectUnpacker and mapped extraction
     """
     if nzo.unpack_dir_info:
         return nzo.unpack_dir_info

@@ -107,22 +107,7 @@ class DirectUnpacker(threading.Thread):
     def set_volumes_for_nzo(self):
         """Loop over all files to detect the names"""
         logging.debug("Parsing setname and volume information for %s" % self.nzo.final_name)
-        none_counter = 0
-        found_counter = 0
-        for nzf in self.nzo.files + self.nzo.finished_files:
-            setname, vol = analyze_rar_filename(nzf.filename)
-            # We matched?
-            if setname:
-                found_counter += 1
-                if setname not in self.total_volumes:
-                    self.total_volumes[setname] = 0
-                self.total_volumes[setname] = max(self.total_volumes[setname], vol)
-            else:
-                none_counter += 1
-
-        # Too much not found? Obfuscated, ignore results
-        if none_counter > found_counter:
-            self.total_volumes = {}
+        self.total_volumes = rar_set_volumes([nzf.filename for nzf in self.nzo.files + self.nzo.finished_files])
 
     @synchronized(START_STOP_LOCK)
     def add(self, nzf: NzbFile):
@@ -378,8 +363,9 @@ class DirectUnpacker(threading.Thread):
         # Remove files
         if self.nzo.unpack_dir_info:
             extraction_path, _, _, one_folder, _ = self.nzo.unpack_dir_info
-            # In case of flat-unpack we need to remove the files manually
-            if one_folder:
+            # In case of flat-unpack, or a folder shared with mapped extraction,
+            # we need to remove the files manually
+            if one_folder or self.nzo.mapped_sets:
                 for path in written:
                     if os.path.islink(path) or os.path.isfile(path):
                         try:
@@ -392,8 +378,9 @@ class DirectUnpacker(threading.Thread):
                     remove_all(extraction_path, recursive=True)
                 except OSError:
                     logging.info("Failed to remove %s after aborting", extraction_path, exc_info=True)
-            # Remove dir-info
-            self.nzo.unpack_dir_info = None
+            # Remove dir-info, unless mapped sets are extracted there
+            if not (self.nzo.mapped_sets and self.nzo.mapped_sets.sets):
+                self.nzo.unpack_dir_info = None
 
         # Reset settings
         self.reset_active()
@@ -429,6 +416,23 @@ def analyze_rar_filename(filename):
         if filename.endswith(".rar"):
             return get_basename(filename), 1
     return None, None
+
+
+def rar_set_volumes(filenames: list[str]) -> dict[str, int]:
+    """The highest volume number of each RAR set the names make up, none when
+    more of the names are not RAR volumes than are, as for an obfuscated job"""
+    total_volumes = {}
+    none_counter = 0
+    for filename in filenames:
+        setname, vol = analyze_rar_filename(filename)
+        if setname:
+            total_volumes[setname] = max(total_volumes.get(setname, 0), vol)
+        else:
+            none_counter += 1
+
+    if none_counter > len(filenames) - none_counter:
+        return {}
+    return total_volumes
 
 
 def abort_all():

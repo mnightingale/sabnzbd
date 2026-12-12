@@ -1349,7 +1349,7 @@ class TestWriter:
     def test_a_failed_write_is_recorded_once(self, make_nzf, caplog, method, is_par2, finished):
         nzf = make_nzf("failed")
         nzf.is_par2 = is_par2
-        nzf.nzo = mock.Mock(lock=threading.RLock(), bytes_missing=0, pp_or_finished=finished)
+        nzf.nzo = mock.Mock(lock=threading.RLock(), bytes_missing=0, pp_or_finished=finished, mapped_sets=None)
         WRITERS[nzf.nzf_id] = writer = mock.Mock()
         KEPT_WRITERS.append(writer)
         writer.flush.side_effect = OSError(errno.EIO, "Input/output error", nzf.filepath)

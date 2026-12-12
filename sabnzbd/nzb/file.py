@@ -31,7 +31,9 @@ from collections import deque
 from operator import attrgetter
 from typing import Optional, Any
 
+import rars
 import sabctools
+import sabnzbd
 from sabnzbd.constants import ASSEMBLER_MAX_IDLE_WRITERS, ASSEMBLER_MAX_STREAM_WRITERS, Status
 from sabnzbd.nzb.article import TryList, Article
 from sabnzbd.downloader import Server
@@ -109,6 +111,7 @@ class NzbFile(TryList):
         "article_count",
         "ready_bytes",
         "next_assemble",
+        "mapped_volume",
     )
 
     def __init__(self, date, subject, raw_article_db, file_bytes, nzo):
@@ -121,6 +124,7 @@ class NzbFile(TryList):
         self.ready_bytes: int = 0
         # When the assembler writes what is ready, even if that is little
         self.next_assemble: float = 0.0
+        self.mapped_volume: Optional[rars.MappedVolume] = None
 
         self.date: datetime.datetime = date
         self.type: Optional[str] = None
@@ -420,7 +424,11 @@ class NzbFile(TryList):
                 return None
             if self.nzo.status is Status.DELETED:
                 raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.filepath)
-            writer = WRITERS[self.nzf_id] = sabctools.FileWriter(self.filepath)
+            if (volume := sabnzbd.mappedextraction.volume_for(self)) is not None:
+                writer = sabctools.FileWriter(target=volume)
+            else:
+                writer = sabctools.FileWriter(self.filepath)
+            WRITERS[self.nzf_id] = writer
         # Once per file, or a busy file would push out all others
         if writer not in KEPT_WRITERS:
             KEPT_WRITERS.append(writer)
@@ -461,6 +469,9 @@ class NzbFile(TryList):
         if writer := WRITERS.get(self.nzf_id):
             writer.close()
             self.release_kept_writer(writer)
+        # Its journal is opened again by a repair
+        if (volume := self.mapped_volume) is not None:
+            volume.close()
 
     @staticmethod
     def release_kept_writer(writer: sabctools.FileWriter) -> None:
@@ -569,6 +580,7 @@ class NzbFile(TryList):
             self.article_count = len(self.decodetable)
         self.ready_bytes = 0
         self.next_assemble = 0.0
+        self.mapped_volume = None
         if isinstance(self.articles, list):
             # Converted from list to dict
             self.articles = {x: x for x in self.articles}
