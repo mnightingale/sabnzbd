@@ -147,9 +147,8 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
 def file_done(nzo: NzbObject, nzf: NzbFile) -> bool:
     """Collect the events of a finished file's mapped set. False once the set stopped before
     writing any member, as for a compressed set, whose volume files are then plain volumes."""
-    setname, _ = analyze_rar_filename(nzf.filename)
     with nzo.mapped_sets.lock:
-        mapped_set = nzo.mapped_sets.sets[setname]
+        mapped_set = nzo.mapped_sets.sets[nzo.mapped_sets.setnames[nzf.nzf_id]]
         status = mapped_set.collect_events(nzo)
         return not status.stop or mapped_set.wrote_member
 
