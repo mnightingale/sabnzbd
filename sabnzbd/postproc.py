@@ -168,6 +168,7 @@ class PostProcessor(Thread):
                     admin_path = os.path.join(sabnzbd.cfg.download_dir.get_path(), basepath)
                     nzo = sabnzbd.filesystem.load_data(filename, admin_path, remove=False)
                     if nzo and nzo.nzo_id == nzo_id:
+                        sabnzbd.mappedextraction.reopen(nzo)
                         self.history_queue.append(nzo)
             else:
                 logging.warning(T("Old queue detected, use Status->Repair to convert the queue"))
@@ -364,7 +365,9 @@ class PostProcessor(Thread):
 
             self.__busy = True
 
-            process_job(nzo)
+            if process_job(nzo) is None:
+                # It stays in the saved queue
+                break
 
             if nzo.to_be_removed:
                 with sabnzbd.db_pool.connection() as history_db:
@@ -382,8 +385,9 @@ class PostProcessor(Thread):
             sabnzbd.Downloader.resume_from_postproc()
 
 
-def process_job(nzo: NzbObject) -> bool:
-    """Process one job"""
+def process_job(nzo: NzbObject) -> Optional[bool]:
+    """Process one job. False when it went back to the queue for more par2 files, None when a
+    shutdown closed its mapped sets, for it to start over after the restart"""
     start = time.time()
 
     # keep track of whether we can continue
@@ -597,8 +601,10 @@ def process_job(nzo: NzbObject) -> bool:
                 all_ok = False
                 unwanted_failed = True
 
-            # Give destination its final name
-            if cfg.folder_rename() and tmp_workdir_complete and not one_folder:
+            # Give destination its final name, a failed job's mapped sets keep theirs for a retry
+            if not all_ok and sabnzbd.mappedextraction.in_progress(nzo):
+                workdir_complete = tmp_workdir_complete
+            elif cfg.folder_rename() and tmp_workdir_complete and not one_folder:
                 if not all_ok:
                     # Rename failed folders so they are easy to recognize
                     workdir_complete = tmp_workdir_complete.replace("_UNPACK_", "_FAILED_")
@@ -689,6 +695,10 @@ def process_job(nzo: NzbObject) -> bool:
         sabnzbd.NzbQueue.handle_duplicate_alternatives(nzo, all_ok)
 
     except Exception:
+        if sabnzbd.__SHUTTING_DOWN__ and nzo.mapped_sets:
+            logging.info("Post-processing of %s was cut short by the shutdown", filename, exc_info=True)
+            return None
+
         logging.error(T("Post Processing Failed for %s (%s)"), filename, T("see logfile"))
         logging.info("Traceback: ", exc_info=True)
 

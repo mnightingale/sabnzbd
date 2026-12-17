@@ -35,6 +35,7 @@ import sabnzbd.cfg
 from sabnzbd import directunpacker, newsunpack, postproc
 from sabnzbd.constants import Status
 from sabnzbd.filesystem import clip_path
+from sabnzbd.mappedextraction import MappedSets
 from sabnzbd.par2file import FilePar2Info
 from tests.testhelper import create_file, make_mock_nzo, wait_for
 
@@ -336,6 +337,17 @@ class TestDirectUnpacker:
         assert not job.unpacker.has_work
         assert not os.path.exists(job.extraction_path)
 
+    def test_abort_removes_the_folder_of_a_job_with_sets_that_were_not_mapped(self, job):
+        volumes = write_set(job.made, "show", {"show.mkv": self.PAYLOAD}, password="right")
+        job.nzo.mapped_sets = MappedSets(job.nzo, {})
+        job.nzo.password = "wrong"
+        job.queue(volumes)
+        for volume in volumes:
+            job.assemble(volume)
+        job.unpacker.join(timeout=10)
+        assert not os.path.exists(job.extraction_path)
+        assert job.nzo.unpack_dir_info is None
+
     def test_flat_unpack_moves_files_to_the_root(self, make_job):
         job = make_job(flat_unpack=True)
         volumes = write_set(job.made, "show", {"deep/er/show.mkv": self.PAYLOAD})
@@ -569,6 +581,16 @@ class TestHandOver:
         job.unpacker.abort()
         assert sorted(os.listdir(job.extraction_path)) == kept
         assert not job.unpacker.has_work
+
+    def test_abort_after_it_ended_removes_only_its_own_files_beside_a_mapped_set(self, job):
+        self._direct_unpack(job)
+        job.nzo.mapped_sets = MappedSets(job.nzo, {})
+        job.nzo.mapped_sets.sets["mapped"] = mock.Mock()
+        create_file(os.path.join(job.extraction_path, "mapped.mkv"))
+
+        job.unpacker.abort()
+        assert os.listdir(job.extraction_path) == ["mapped.mkv"]
+        assert job.nzo.unpack_dir_info is not None
 
     def test_deleted_job_that_went_back_for_more_par2_leaves_nothing(self, job, complete_dir):
         job.nzo.unpack_dir_info = None
