@@ -19,8 +19,11 @@
 tests.test_mappedextraction - RAR sets extracted while they download
 """
 
+import array
 import glob
 import hashlib
+import logging
+import shutil
 import os
 import random
 from types import SimpleNamespace
@@ -30,13 +33,28 @@ from zlib import crc32
 
 import pytest
 import rars
+import sabctools
 
 import sabnzbd
 import sabnzbd.cfg as cfg
-from sabnzbd import mappedextraction
+from sabnzbd import mappedextraction, par2repair
 from sabnzbd.assembler import Assembler
-from sabnzbd.newsunpack import unpacker
+from sabnzbd.newsunpack import par2_repair, unpacker
 from sabnzbd.nzb import Article, NzbFile, NzbObject
+from tests.testhelper import SAB_BASE_DIR
+
+FIXTURES = os.path.join(SAB_BASE_DIR, "data", "mapped_extraction")
+# The block size of the fixtures' par2 sets
+PAR2_BLOCK_SIZE = 1024
+VOLUMES = tuple(f"set.part0{number}.rar" for number in range(1, 6))
+
+
+def fixture_files(*names: str) -> dict[str, bytes]:
+    files = {}
+    for name in names:
+        with open(os.path.join(FIXTURES, name), "rb") as file:
+            files[name] = file.read()
+    return files
 
 
 def contents(length: int, seed: int) -> bytes:
@@ -94,6 +112,7 @@ class Download:
         article_size: int = 3000,
         posted_names: Optional[dict[str, str]] = None,
         named_late: frozenset[str] = frozenset(),
+        block_size: Optional[int] = None,
     ):
         self.volumes = volumes
         self.extraction_path = os.path.join(tmp_path, "complete", "_UNPACK_job")
@@ -129,6 +148,15 @@ class Download:
                     article.decoded_size = len(piece)
                     article.crc32 = crc32(piece)
                     article.tries = 1
+                    if block_size:
+                        # The CRC of each piece between multiples of the par2 block size, as the decoder gives
+                        article.block_size = block_size
+                        article.block_crcs = array.array("I")
+                        position = offset
+                        while position < offset + len(piece):
+                            end = min((position // block_size + 1) * block_size, offset + len(piece))
+                            article.block_crcs.append(crc32(piece[position - offset : end - offset]))
+                            position = end
                     nzf.decodetable.append(article)
                     self.articles.append((article, piece))
 
@@ -365,3 +393,183 @@ class TestPostProcessing:
         assert sorted(newfiles) == sorted(os.path.join(download.extraction_path, name) for name in compressible)
         assert tree(download.extraction_path) == expected(download.volumes)
         assert os.listdir(download.nzo.download_path) == []
+
+
+@pytest.mark.usefixtures("mapped_on", "assembler")
+class TestRepair:
+    @pytest.fixture(autouse=True)
+    def post_processor(self, monkeypatch):
+        monkeypatch.setattr(sabnzbd, "PostProcessor", SimpleNamespace(rar_cancellation=None), raising=False)
+
+    @pytest.fixture
+    def expected(self, tmp_path) -> dict[str, bytes]:
+        with rars.RarFile(os.path.join(FIXTURES, VOLUMES[0])) as archive:
+            archive.extractall(os.path.join(tmp_path, "expected"))
+        return tree(os.path.join(tmp_path, "expected"))
+
+    def downloaded(
+        self,
+        tmp_path,
+        missing: tuple[tuple[str, int], ...] = (),
+        damaged: tuple[tuple[str, int], ...] = (),
+        names: tuple[str, ...] = VOLUMES,
+    ) -> Download:
+        """The fixtures downloaded but for the (file, offset) articles missing or damaged"""
+        download = Download(tmp_path, fixture_files(*names), block_size=PAR2_BLOCK_SIZE)
+        written = []
+        for article, data in download.shuffled():
+            key = (article.nzf.filename, article.data_begin)
+            if key in missing or key in damaged:
+                article.failed = True
+                article.crc32 = article.block_size = article.block_crcs = None
+            if key in damaged:
+                data = bytes(byte ^ 0xFF for byte in data[:100]) + data[100:]
+            if key not in missing:
+                written.append((article, data))
+        download.write(written)
+        download.finish_files()
+        download.nzo.pp_active = True
+        download.nzo.delete = True
+        mappedextraction.finish(download.nzo)
+        return download
+
+    def add_parfiles(self, download: Download, setname: str, *names: str):
+        """par2 files downloaded for the set"""
+        for name in names:
+            shutil.copy(os.path.join(FIXTURES, name), download.path(name))
+            download.nzo.extrapars.setdefault(setname, []).append(
+                SimpleNamespace(filename=name, completed=True, blocks=0)
+            )
+
+    def unpacked(self, download: Download) -> list[str]:
+        with mock.patch("sabnzbd.newsunpack.rar_extract") as rar_extract:
+            error, newfiles = unpacker(download.nzo, download.extraction_path, False)
+        assert not error
+        rar_extract.assert_not_called()
+        return newfiles
+
+    def test_missing_articles_are_repaired_through_the_mapped_volumes(self, tmp_path, expected, caplog):
+        download = self.downloaded(tmp_path, missing=(("set.part02.rar", 3000), ("set.part04.rar", 9000)))
+        self.add_parfiles(download, "set", "set.par2", "set.vol00+04.par2", "set.vol04+30.par2")
+
+        assert par2_repair(download.nzo, "set") == (False, True)
+
+        # The blocks of the two missing articles, and nothing else
+        assert "8 of 75 blocks missing" in caplog.text
+        assert os.listdir(download.nzo.download_path) == []
+        assert sorted(self.unpacked(download)) == sorted(
+            os.path.join(download.extraction_path, name) for name in expected
+        )
+        assert tree(download.extraction_path) == expected
+
+    def test_a_member_failed_by_a_damaged_article_is_repaired_and_verified(self, tmp_path, expected, caplog):
+        download = self.downloaded(tmp_path, damaged=(("set.part02.rar", 6000),))
+        assert "failed one.bin: checksum" in caplog.text
+        self.add_parfiles(download, "set", "set.par2", "set.vol00+04.par2")
+
+        caplog.set_level(logging.DEBUG)
+        assert par2_repair(download.nzo, "set") == (False, True)
+
+        assert os.listdir(download.nzo.download_path) == []
+        self.unpacked(download)
+        assert "verified one.bin" in caplog.text
+        assert tree(download.extraction_path) == expected
+
+    @pytest.mark.xfail(
+        reason="rars reports the set complete, and removes its journals, while the first volume's headers are missing",
+        strict=True,
+    )
+    def test_a_set_whose_first_header_article_is_missing_resumes_once_repaired(self, tmp_path, expected):
+        download = self.downloaded(tmp_path, missing=(("set.part01.rar", 0),))
+        assert "one.bin" not in tree(download.extraction_path)
+        self.add_parfiles(download, "set", "set.par2", "set.vol00+04.par2")
+
+        assert par2_repair(download.nzo, "set") == (False, True)
+
+        assert os.listdir(download.nzo.download_path) == []
+        assert sorted(self.unpacked(download)) == sorted(
+            os.path.join(download.extraction_path, name) for name in expected
+        )
+        assert tree(download.extraction_path) == expected
+
+    def test_a_set_that_needs_repair_is_not_handed_over_without_it(self, tmp_path):
+        download = self.downloaded(tmp_path, missing=(("set.part01.rar", 0),))
+
+        error, newfiles = unpacker(download.nzo, download.extraction_path, False)
+
+        assert error
+        assert newfiles == []
+        assert download.nzo.fail_msg
+
+    def test_a_healthy_set_is_verified_without_reading_its_mapped_volumes(self, tmp_path, caplog):
+        download = self.downloaded(tmp_path)
+        self.add_parfiles(download, "set", "set.par2")
+        # Its journals are gone and its outputs moved away
+        os.rename(download.extraction_path, os.path.join(tmp_path, "moved"))
+
+        session = par2repair.create_session(download.nzo, "set", download.path("set.par2"))
+        assert session.open() == sabctools.Par2Result.SUCCESS
+        session.apply_known_blocks()
+
+        assert session.verify() == sabctools.Par2Result.SUCCESS
+        assert session.repairer.quick_verified_files == len(VOLUMES)
+        assert "par2 error" not in caplog.text
+        par2repair.discard(download.nzo)
+
+    def test_a_set_stopped_at_a_compressed_member_has_the_rest_extracted(self, tmp_path):
+        members = {
+            "one.bin": contents(30_000, 1),
+            "text.txt": b"compressible text " * 5000,
+            "three.bin": contents(20_000, 3),
+        }
+        volumes = build_set(os.path.join(tmp_path, "made"), members, level=3)
+        download = Download(tmp_path, volumes)
+        download.write(download.shuffled())
+        download.finish_files()
+        download.nzo.pp_active = True
+        mappedextraction.finish(download.nzo)
+        # The stored member is finalised through the mapping
+        assert tree(download.extraction_path) == {"one.bin": members["one.bin"]}
+
+        assert sorted(self.unpacked(download)) == sorted(
+            os.path.join(download.extraction_path, name) for name in members
+        )
+        assert tree(download.extraction_path) == members
+        assert os.listdir(download.nzo.download_path) == []
+
+    def test_a_set_too_damaged_to_repair_is_repaired_on_a_retry_with_more_recovery_blocks(self, tmp_path, expected):
+        download = self.downloaded(tmp_path, missing=(("set.part02.rar", 3000), ("set.part04.rar", 9000)))
+        self.add_parfiles(download, "set", "set.par2", "set.vol00+04.par2")
+
+        assert par2_repair(download.nzo, "set") == (False, False)
+        assert "not enough repair blocks" in download.nzo.fail_msg
+        assert download.nzo.mapped_sets.sets["set"].extraction.status().needs_repair
+
+        self.add_parfiles(download, "set", "set.vol04+30.par2")
+        download.nzo.fail_msg = ""
+        mappedextraction.finish(download.nzo)
+        assert par2_repair(download.nzo, "set") == (False, True)
+
+        self.unpacked(download)
+        assert tree(download.extraction_path) == expected
+        assert os.listdir(download.nzo.download_path) == []
+
+    def test_a_mapped_set_and_a_plain_file_in_one_par2_set_are_both_repaired(self, tmp_path, expected):
+        download = self.downloaded(
+            tmp_path, missing=(("set.part03.rar", 6000), ("readme.nfo", 3000)), names=(*VOLUMES, "readme.nfo")
+        )
+        assert download.nzo.files_table and all(
+            (nzf.mapped_volume is None) == (nzf.filename == "readme.nfo") for nzf in download.nzfs
+        )
+        self.add_parfiles(download, "mixed", "mixed.par2", "mixed.vol00+30.par2")
+
+        assert par2_repair(download.nzo, "mixed") == (False, True)
+
+        with (
+            open(download.path("readme.nfo"), "rb") as file,
+            open(os.path.join(FIXTURES, "readme.nfo"), "rb") as fixture,
+        ):
+            assert file.read() == fixture.read()
+        self.unpacked(download)
+        assert tree(download.extraction_path) == expected
+        assert os.listdir(download.nzo.download_path) == ["readme.nfo"]

@@ -294,6 +294,8 @@ def unpacker(
 
     # Sets extracted while they downloaded, whose volume files are already gone
     if depth == 1 and nzo.mapped_sets:
+        if not sabnzbd.mappedextraction.complete_sets(nzo):
+            return True, []
         with nzo.mapped_sets.lock:
             for _volumes, files in nzo.mapped_sets.finished.values():
                 newfiles.extend(files)
