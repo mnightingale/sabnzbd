@@ -885,7 +885,11 @@ class TestProcessJobMissingArticles:
 
     @staticmethod
     def _process_job(
-        nzo: mock.Mock, rars: list[str] = (), unpack_error: int = 0, re_add: bool = False
+        nzo: mock.Mock,
+        rars: list[str] = (),
+        unpack_error: int = 0,
+        re_add: bool = False,
+        files: list[str] = ("file_one", "file_two"),
     ) -> dict[str, mock.Mock]:
         file_sorter = mock.Mock()
         file_sorter.sorter_active = False
@@ -916,8 +920,9 @@ class TestProcessJobMissingArticles:
             ) as mocks,
             mock.patch.object(sabnzbd, "NzbQueue", create=True),
             mock.patch.object(sabnzbd, "db_pool", create=True),
+            mock.patch("sabnzbd.mappedextraction.finish"),
         ):
-            mocks["globber"].return_value = ["file_one", "file_two"]
+            mocks["globber"].return_value = list(files)
             mocks["parring"].return_value = (False, re_add)
             mocks["build_filelists"].return_value = ([], list(rars), [], [], [])
             mocks["unpacker"].return_value = (unpack_error, [])
@@ -970,6 +975,19 @@ class TestProcessJobMissingArticles:
         self._process_job(nzo, rars=["test_job.rar"])
         assert nzo.status == Status.FAILED
         assert nzo.fail_msg
+
+    def test_an_empty_download_folder_is_failed(self):
+        nzo = self._make_nzo(bytes_missing=0, extrapars={})
+        self._process_job(nzo, files=["__ADMIN__"])
+        assert nzo.status == Status.FAILED
+        assert nzo.fail_msg.startswith("Download failed - Not on your server(s)")
+
+    def test_a_download_folder_emptied_by_mapped_extraction_is_completed(self):
+        nzo = self._make_nzo(bytes_missing=0, extrapars={})
+        nzo.mapped_sets = mock.Mock(sets={"set": mock.Mock()}, unpack_dir_info=None)
+        self._process_job(nzo, files=["__ADMIN__"])
+        assert nzo.status == Status.COMPLETED
+        assert not nzo.fail_msg
 
     def test_missing_articles_with_par2_is_completed(self):
         # Repair either succeeded or par_error already failed the job

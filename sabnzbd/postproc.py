@@ -431,7 +431,7 @@ def process_job(nzo: NzbObject) -> bool:
 
     try:
         # If no files are present (except __admin__), fail the job
-        if all_ok and len(globber(nzo.download_path)) < 2:
+        if all_ok and len(globber(nzo.download_path)) < 2 and not (nzo.mapped_sets and nzo.mapped_sets.sets):
             if nzo.precheck:
                 _, ratio = nzo.check_availability_ratio()
                 emsg = T("Download might fail, only %s of required %s available") % (ratio, cfg.req_completion_rate())
