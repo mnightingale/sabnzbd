@@ -19,6 +19,7 @@
 tests.test_mappedextraction - RAR sets extracted while they download
 """
 
+import glob
 import hashlib
 import os
 import random
@@ -170,6 +171,7 @@ def mapped_on(monkeypatch):
 
 @pytest.fixture
 def assembler(tmp_path, monkeypatch):
+    monkeypatch.setattr(NzbObject, "admin_path", property(lambda nzo: os.path.join(tmp_path, "admin")))
     sabnzbd.Downloader = SimpleNamespace(paused=False)
     sabnzbd.ArticleCache = SimpleNamespace(load_article=lambda article: None)
     sabnzbd.Assembler = Assembler()
@@ -208,6 +210,21 @@ class TestDuringDownload:
 
         assert tree(download.extraction_path) == expected(download.volumes)
         assert os.listdir(download.nzo.download_path) == []
+
+    def test_a_set_keeps_its_journals_in_the_job_admin_folder_until_it_is_extracted(self, tmp_path, expected):
+        download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), MEMBERS))
+        articles = download.shuffled()
+
+        download.write(articles[:-1])
+        assert sorted(glob.glob("*.rars-journal", root_dir=os.path.join(tmp_path, "admin"))) == sorted(
+            f"{name}.rars-journal" for name in download.volumes
+        )
+        assert os.listdir(download.nzo.download_path) == []
+
+        download.write(articles[-1:])
+        download.finish_files()
+        assert tree(download.extraction_path) == expected(download.volumes)
+        assert glob.glob("*.rars-journal", root_dir=os.path.join(tmp_path, "admin")) == []
 
     def test_a_stored_set_assembled_in_order_from_the_cache_is_extracted(self, tmp_path, expected):
         download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), MEMBERS))

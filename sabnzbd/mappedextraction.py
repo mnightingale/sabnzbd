@@ -29,6 +29,7 @@ import rars
 
 import sabnzbd.cfg as cfg
 from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes
+from sabnzbd.constants import MAPPED_VOLUME_COPY_SIZE
 from sabnzbd.misc import format_time_string
 from sabnzbd.nzb import NzbFile, NzbObject
 from sabnzbd.postproc import prepare_extraction_path
@@ -37,9 +38,9 @@ from sabnzbd.postproc import prepare_extraction_path
 class MappedSet:
     """One RAR set whose volumes are written through the mapped volumes of a rars.MappedExtraction"""
 
-    def __init__(self, setname: str, directory: str, password: Optional[str]):
+    def __init__(self, setname: str, directory: str, admin: str, password: Optional[str]):
         self.setname = setname
-        self.extraction = rars.MappedExtraction(directory, password=password)
+        self.extraction = rars.MappedExtraction(directory, admin, password=password)
         self.nzfs: list[NzbFile] = []
         self.start = time.time()
         self.verified = 0
@@ -134,7 +135,7 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
 
             logging.info("Mapping RAR set %s of %s into %s", setname, nzo.final_name, directory)
             mapped_set = mapped.sets[setname] = MappedSet(
-                setname, directory, nzo.correct_password or nzo.password or None
+                setname, directory, nzo.admin_path, nzo.correct_password or nzo.password or None
             )
 
         nzf.mapped_volume = mapped_set.extraction.volume(nzf.filepath, size=nzf.file_size)
@@ -144,13 +145,24 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
     return nzf.mapped_volume
 
 
+def write_volume_file(volume: rars.MappedVolume, path: str):
+    """Write a mapped volume's bytes, kept in its journal, out as a plain volume file"""
+    size = volume.size
+    with open(path, "wb") as file:
+        for offset in range(0, size, MAPPED_VOLUME_COPY_SIZE):
+            file.write(volume.read(offset, min(MAPPED_VOLUME_COPY_SIZE, size - offset)))
+
+
 def file_done(nzo: NzbObject, nzf: NzbFile) -> bool:
     """Collect the events of a finished file's mapped set. False once the set stopped before
-    writing any member, as for a compressed set, whose volume files are then plain volumes."""
+    writing any member, as for a compressed set, whose volume is then written out as a plain volume."""
     with nzo.mapped_sets.lock:
         mapped_set = nzo.mapped_sets.sets[nzo.mapped_sets.setnames[nzf.nzf_id]]
         status = mapped_set.collect_events(nzo)
-        return not status.stop or mapped_set.wrote_member
+        if not status.stop or mapped_set.wrote_member:
+            return True
+    write_volume_file(nzf.mapped_volume, nzf.filepath)
+    return False
 
 
 def progress(nzo: NzbObject) -> Optional[str]:
@@ -187,7 +199,10 @@ def finish(nzo: NzbObject):
                 logging.info("Mapped extraction completed %s", setname)
             elif not mapped_set.wrote_member:
                 logging.info("Mapped extraction of %s wrote no member, unpacking its volumes", setname)
-                mapped_set.extraction.close()
+                for nzf in mapped_set.nzfs:
+                    if not os.path.exists(nzf.filepath):
+                        write_volume_file(nzf.mapped_volume, nzf.filepath)
+                mapped_set.extraction.close(remove=True)
                 for nzf in mapped_set.nzfs:
                     nzf.mapped_volume = None
                 del mapped.sets[setname]
