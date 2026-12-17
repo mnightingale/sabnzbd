@@ -416,6 +416,11 @@ def halt():
         except Exception:
             logging.error(T("Fatal error at saving state"), exc_info=True)
 
+        # Once the queue is saved
+        sabnzbd.NzbQueue.close_mapped_sets()
+        for nzo in sabnzbd.PostProcessor.get_queue():
+            sabnzbd.mappedextraction.close(nzo)
+
         # The Scheduler cannot be stopped when the stop was scheduled.
         # Since all warm-restarts have been removed, it's not longer
         # needed to stop the scheduler.
