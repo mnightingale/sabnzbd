@@ -243,6 +243,8 @@ def unpacker(
 
     # RAR sets extracted while they downloaded
     if depth == 1 and nzo.mapped_sets:
+        if not sabnzbd.mappedextraction.complete_sets(nzo):
+            return True, []
         with nzo.mapped_sets.lock:
             for files in nzo.mapped_sets.finished.values():
                 newfiles.extend(files)
