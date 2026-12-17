@@ -19,7 +19,7 @@ guessit==4.5.5
 babelfish==0.6.1
 rebulk==6.0.3
 hachoir==3.4.0
-rars @ git+https://github.com/bitplane/rars.git@48669f64b2ef3c4392a5d9a225d3afd740b33b43
+rars @ git+https://github.com/bitplane/rars.git@497341daa882d91950cc05e22392e2f659dda5b6
 
 # starlette/uvicorn
 starlette==1.10.0
