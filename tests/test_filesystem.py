@@ -54,6 +54,7 @@ from sabnzbd.constants import (
     DuplicateStatus,
     Status,
 )
+from sabnzbd.mappedextraction import MappedSets
 from sabnzbd.nzb import NzbObject
 from sabnzbd.nzb.article import Article, ArticleSaver
 from sabnzbd.nzb.file import NzbFile, NzbFileSaver
@@ -1820,6 +1821,7 @@ class TestQueuePickleTypes:
             "unwanted_ext": 0,
             "renames": {"old.rar": "test.part01.rar"},
             "time_added": 1704110400,
+            "mapped_sets": MappedSets(None, {nzf_id: "test"}),
         }
 
         objects = {

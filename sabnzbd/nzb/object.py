@@ -55,6 +55,7 @@ from sabnzbd.constants import (
     DuplicateStatus,
     NZO_FILE,
     ONDISK_FILE,
+    MAPPED_FILE,
 )
 from sabnzbd.misc import (
     to_units,
@@ -217,6 +218,7 @@ NzbObjectSaver = (
     "unwanted_ext",
     "renames",
     "time_added",
+    "mapped_sets",
 )
 
 NzoAttributeSaver = ("cat", "pp", "script", "priority", "final_name", "password", "url")
@@ -577,7 +579,9 @@ class NzbObject(TryList):
         # Sort the files in the queue
         self.sort_nzfs()
 
-        if not reuse:
+        if reuse:
+            sabnzbd.mappedextraction.restore(self)
+        else:
             sabnzbd.mappedextraction.find_sets(self)
 
         # Copy known meta fields to nzo_info, if not already set
@@ -1726,6 +1730,11 @@ class NzbObject(TryList):
         # Abort DirectUnpack and let it remove files
         self.abort_direct_unpacker()
 
+        # Kept for a retry unless all data goes, and what they extracted goes too when the job is deleted
+        if self.mapped_sets and not delete_all_data:
+            save_data(self.mapped_sets.state(), MAPPED_FILE, self.admin_path, silent=True)
+        sabnzbd.mappedextraction.close(self, remove=delete_all_data, discard=delete_all_data and not self.pp_active)
+
         # Release the par2 repairers
         for session in self.par2_sessions.values():
             session.close()
@@ -1992,7 +2001,6 @@ class NzbObject(TryList):
         self.to_be_removed = False
         self.direct_unpacker = None
         self.unpack_dir_info = None
-        self.mapped_sets = None
         self.par2_sessions = {}
         self.rar_cancellation = None
         self.par2_rewritten = set()

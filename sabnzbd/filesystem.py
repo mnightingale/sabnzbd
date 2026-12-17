@@ -1275,6 +1275,7 @@ _SAFE_GLOBALS = {
     ("sabnzbd.nzb.file", "NzbFile"),
     ("sabnzbd.nzb.article", "Article"),
     ("sabnzbd.par2file", "FilePar2Info"),
+    ("sabnzbd.mappedextraction", "MappedSets"),
     ("sabnzbd.nzbstuff", "NzbObject"),
     ("sabnzbd.nzbstuff", "NzbFile"),
     ("sabnzbd.nzbstuff", "Article"),

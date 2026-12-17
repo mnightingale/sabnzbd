@@ -170,6 +170,7 @@ class PostProcessor(Thread):
                     admin_path = os.path.join(sabnzbd.cfg.download_dir.get_path(), basepath)
                     nzo = sabnzbd.filesystem.load_data(filename, admin_path, remove=False)
                     if nzo and nzo.nzo_id == nzo_id:
+                        sabnzbd.mappedextraction.reopen(nzo)
                         self.history_queue.append(nzo)
             else:
                 logging.warning(T("Old queue detected, use Status->Repair to convert the queue"))
@@ -594,8 +595,10 @@ def process_job(nzo: NzbObject) -> bool:
                 all_ok = False
                 unwanted_failed = True
 
-            # Give destination its final name
-            if cfg.folder_rename() and tmp_workdir_complete and not one_folder:
+            # Give destination its final name, a failed job's mapped sets keep theirs for a retry
+            if not all_ok and sabnzbd.mappedextraction.in_progress(nzo):
+                workdir_complete = tmp_workdir_complete
+            elif cfg.folder_rename() and tmp_workdir_complete and not one_folder:
                 if not all_ok:
                     # Rename failed folders so they are easy to recognize
                     workdir_complete = tmp_workdir_complete.replace("_UNPACK_", "_FAILED_")

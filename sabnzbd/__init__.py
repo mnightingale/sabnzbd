@@ -418,6 +418,11 @@ def halt():
         # Only after saving, which records the writes that failed
         sabnzbd.Assembler.close_all_writers()
 
+        # Once nothing writes to them
+        sabnzbd.NzbQueue.close_mapped_sets()
+        for nzo in sabnzbd.PostProcessor.get_queue():
+            sabnzbd.mappedextraction.close(nzo)
+
         # The Scheduler cannot be stopped when the stop was scheduled.
         # Since all warm-restarts have been removed, it's not longer
         # needed to stop the scheduler.

@@ -123,6 +123,7 @@ class NzbQueue:
             for path, filename, remove in attempts:
                 nzo = sabnzbd.filesystem.load_data(filename, path, remove=remove)
                 if nzo:
+                    sabnzbd.mappedextraction.reopen(nzo)
                     nzo.reset_lost_articles()
                     self.add(nzo, save=False, quiet=True)
                     folders.append(folder)
@@ -145,6 +146,12 @@ class NzbQueue:
                             remove_file(item)
                         except Exception:
                             pass
+
+    @NzbQueueLocker
+    def close_mapped_sets(self):
+        """Close the mapped sets of every job, once the queue is saved"""
+        for nzo in self.__nzo_list:
+            sabnzbd.mappedextraction.close(nzo)
 
     @NzbQueueLocker
     def scan_jobs(self, all_jobs: bool = False, action: bool = True) -> list[str]:
