@@ -242,6 +242,20 @@ class TestDuringDownload:
         assert tree(download.extraction_path) == expected(download.volumes)
         assert os.listdir(download.nzo.download_path) == []
 
+    def test_a_set_streamed_before_its_type_is_known_is_extracted(self, tmp_path, expected):
+        download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), MEMBERS))
+        # The first article of each file opens its handle for the decoder to stream into
+        for nzf in download.nzfs:
+            nzf.type = None
+            sabnzbd.Assembler.get_writer(nzf, stream=True)
+            nzf.type = "yenc"
+
+        download.write(download.shuffled())
+        download.finish_files()
+
+        assert tree(download.extraction_path) == expected(download.volumes)
+        assert os.listdir(download.nzo.download_path) == []
+
     def test_no_volume_file_is_allocated_near_its_size_while_it_downloads(self, tmp_path):
         members = {"big.bin": contents(1_000_000, 4)}
         download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), members, volume_size=300_000), 50_000)

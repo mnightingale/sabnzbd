@@ -1081,6 +1081,7 @@ class TestWriterCache:
         nzf.deleted = False
         nzf.mapped_volume = None
         nzf.nzo.removed_from_queue = False
+        nzf.nzo.mapped_sets = None
         return nzf
 
     def test_the_same_handle_is_reused(self, assembler, tmp_path):

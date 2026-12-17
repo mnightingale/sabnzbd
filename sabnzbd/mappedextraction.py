@@ -105,7 +105,7 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
         return nzf.mapped_volume
 
     nzo = nzf.nzo
-    if not (mapped := nzo.mapped_sets) or nzf.type != "yenc":
+    if not (mapped := nzo.mapped_sets) or nzf.type == "uu":
         return None
     if not (setname := mapped.setnames.get(nzf.nzf_id)):
         return None
