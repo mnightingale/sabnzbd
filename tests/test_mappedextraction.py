@@ -475,10 +475,6 @@ class TestRepair:
         assert "verified one.bin" in caplog.text
         assert tree(download.extraction_path) == expected
 
-    @pytest.mark.xfail(
-        reason="rars reports the set complete, and removes its journals, while the first volume's headers are missing",
-        strict=True,
-    )
     def test_a_set_whose_first_header_article_is_missing_resumes_once_repaired(self, tmp_path, expected):
         download = self.downloaded(tmp_path, missing=(("set.part01.rar", 0),))
         assert "one.bin" not in tree(download.extraction_path)
