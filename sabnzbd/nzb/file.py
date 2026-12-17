@@ -311,7 +311,9 @@ class NzbFile(TryList):
     def rename(self, path: str):
         """Rename the file on disk while it is being written, an open handle keeps writing to it"""
         with self.file_lock, sabnzbd.Assembler.writers_lock:
-            if os.path.lexists(self.filepath):
+            if self.mapped_volume is not None:
+                self.mapped_volume.rename(path)
+            elif os.path.lexists(self.filepath):
                 os.replace(self.filepath, path)
             self.filepath = path
 
