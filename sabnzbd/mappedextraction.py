@@ -178,6 +178,23 @@ def progress(nzo: NzbObject) -> Optional[str]:
     return None
 
 
+def hand_over(
+    nzo: NzbObject, setname: str, mapped_set: MappedSet, status: rars.MappedStatus, rest: Optional[list[str]] = None
+):
+    """Enter a set whose members are all in place in the job's finished sets, as Direct Unpack's are,
+    and write out any file that was named as one of its volumes but is no part of it"""
+    left_out = [volume.path for volume, _ in mapped_set.extraction.status().left_out]
+    for nzf in mapped_set.nzfs:
+        if nzf.mapped_volume.path in left_out:
+            logging.info("Mapped extraction of %s left out %s", setname, nzf.filename)
+            write_volume_file(nzf.mapped_volume, nzf.filepath)
+    files = [os.fspath(member.path) for member in status.members if member.path] + (rest or [])
+    nzo.mapped_sets.finished[setname] = ([nzf.filepath for nzf in mapped_set.nzfs], files)
+    msg = T("Unpacked %s files/folders in %s") % (len(files), format_time_string(time.time() - mapped_set.start))
+    nzo.set_unpack_info("Unpack", "%s - %s" % (T("Direct Unpack"), msg), setname)
+    logging.info("Mapped extraction completed %s", setname)
+
+
 def finish(nzo: NzbObject):
     """Tell each mapped set nothing more is coming. A set whose members all verified is
     handed to unpacking as finished, one that stopped before writing any member is left as
@@ -190,19 +207,7 @@ def finish(nzo: NzbObject):
             mapped_set.extraction.finish()
             status = mapped_set.collect_events(nzo)
             if status.state is rars.MappedSetState.COMPLETE:
-                left_out = [volume.path for volume, _ in status.left_out]
-                for nzf in mapped_set.nzfs:
-                    if nzf.mapped_volume.path in left_out:
-                        logging.info("Mapped extraction of %s left out %s", setname, nzf.filename)
-                        write_volume_file(nzf.mapped_volume, nzf.filepath)
-                files = [os.fspath(member.path) for member in status.members if member.path]
-                mapped.finished[setname] = ([nzf.filepath for nzf in mapped_set.nzfs], files)
-                msg = T("Unpacked %s files/folders in %s") % (
-                    len(files),
-                    format_time_string(time.time() - mapped_set.start),
-                )
-                nzo.set_unpack_info("Unpack", "%s - %s" % (T("Direct Unpack"), msg), setname)
-                logging.info("Mapped extraction completed %s", setname)
+                hand_over(nzo, setname, mapped_set, status)
             elif not mapped_set.wrote_member:
                 logging.info("Mapped extraction of %s wrote no member, unpacking its volumes", setname)
                 for nzf in mapped_set.nzfs:
@@ -212,3 +217,39 @@ def finish(nzo: NzbObject):
                 for nzf in mapped_set.nzfs:
                     nzf.mapped_volume = None
                 del mapped.sets[setname]
+
+
+def complete_sets(nzo: NzbObject) -> bool:
+    """Hand each mapped set left after repair to unpacking, extracting the rest of one that
+    stopped at a compressed member first. False when a set could not be completed."""
+    if not (mapped := nzo.mapped_sets):
+        return True
+
+    with mapped.lock:
+        for setname, mapped_set in mapped.sets.items():
+            if setname in mapped.finished:
+                continue
+            status = mapped_set.collect_events(nzo)
+            if status.state is rars.MappedSetState.COMPLETE:
+                hand_over(nzo, setname, mapped_set, status)
+                continue
+
+            error = T("Missing files")
+            if status.state is rars.MappedSetState.STOPPED:
+                logging.info("Mapped extraction of %s extracts the rest from %s", setname, status.stop.name)
+                try:
+                    rest = [os.fspath(path) for path in mapped_set.extraction.extract_rest()]
+                except (rars.Error, OSError, ValueError) as rest_error:
+                    error = str(rest_error)
+                else:
+                    hand_over(nzo, setname, mapped_set, status, rest)
+                    continue
+            elif status.stop:
+                error = status.stop.kind.value
+
+            msg = T("Unpacking failed, %s") % error
+            nzo.fail_msg = msg
+            nzo.set_unpack_info("Unpack", msg, setname)
+            logging.info("Mapped extraction of %s could not be completed: %s", setname, error)
+            return False
+    return True
