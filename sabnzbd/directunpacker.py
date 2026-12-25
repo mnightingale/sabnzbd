@@ -316,9 +316,10 @@ class DirectUnpacker(threading.Thread):
         # Remove files
         if self.nzo.unpack_dir_info:
             extraction_path, _, _, one_folder, _ = self.nzo.unpack_dir_info
+            mapped = self.nzo.mapped_sets and self.nzo.mapped_sets.sets
             # In case of flat-unpack, or a folder shared with mapped extraction,
             # we need to remove the files manually
-            if one_folder or self.nzo.mapped_sets:
+            if one_folder or mapped:
                 for path in written:
                     if os.path.islink(path) or os.path.isfile(path):
                         try:
@@ -332,7 +333,7 @@ class DirectUnpacker(threading.Thread):
                 except OSError:
                     logging.info("Failed to remove %s after aborting", extraction_path, exc_info=True)
             # Remove dir-info, unless mapped sets are extracted there
-            if not (self.nzo.mapped_sets and self.nzo.mapped_sets.sets):
+            if not mapped:
                 self.nzo.unpack_dir_info = None
 
         # Reset settings

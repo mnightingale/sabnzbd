@@ -29,6 +29,7 @@ import pytest
 import rars
 
 from sabnzbd import directunpacker
+from sabnzbd.mappedextraction import MappedSets
 from tests.testhelper import make_mock_nzo, wait_for
 
 
@@ -225,6 +226,17 @@ class TestDirectUnpacker:
         job.unpacker.join(timeout=10)
         assert not job.unpacker.success_sets
         assert not os.path.exists(job.extraction_path)
+
+    def test_abort_removes_the_folder_of_a_job_with_sets_that_were_not_mapped(self, job):
+        volumes = write_set(job.made, "show", {"show.mkv": self.PAYLOAD}, password="right")
+        job.nzo.mapped_sets = MappedSets(job.nzo, {})
+        job.nzo.password = "wrong"
+        job.queue(volumes)
+        for volume in volumes:
+            job.assemble(volume)
+        job.unpacker.join(timeout=10)
+        assert not os.path.exists(job.extraction_path)
+        assert job.nzo.unpack_dir_info is None
 
     def test_flat_unpack_moves_files_to_the_root(self, make_job):
         job = make_job(flat_unpack=True)
