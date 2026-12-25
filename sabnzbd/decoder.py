@@ -295,6 +295,9 @@ def decode_yenc(article: Article, response: sabctools.NNTPResponse) -> Optional[
                     file_size = response.file_size
                 nzf.file_size = file_size
 
+    if decoded_data is not None and article.lowest_partnum and nzf.nzo.mapped_sets:
+        sabnzbd.mappedextraction.check_password(nzf, decoded_data)
+
     return decoded_data
 
 
