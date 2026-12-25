@@ -41,6 +41,7 @@ import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd import mappedextraction, par2repair
 from sabnzbd.assembler import Assembler
+from sabnzbd.decoder import decode_yenc
 from sabnzbd.filesystem import RestrictedUnpickler
 from sabnzbd.newsunpack import par2_repair, unpacker
 from sabnzbd.nzb import Article, NzbFile, NzbObject
@@ -75,13 +76,14 @@ def build_set(
     directory: str,
     members: dict[str, bytes],
     level: int = 0,
-    volume_size: int = 16384,
+    volume_size: Optional[int] = 16384,
     password: Optional[str] = None,
     encrypt_headers: bool = False,
+    version: str = "rar50",
 ) -> dict[str, bytes]:
     """The volumes of a RAR set by file name"""
     builder = rars.RarBuilder(
-        version="rar50", level=level, volume_size=volume_size, password=password, encrypt_headers=encrypt_headers
+        version=version, level=level, volume_size=volume_size, password=password, encrypt_headers=encrypt_headers
     )
     for name, data in members.items():
         builder.add_bytes(data, name)
@@ -195,6 +197,24 @@ class Download:
     def path(self, name: str) -> str:
         return os.path.join(self.nzo.download_path, name)
 
+    def decode_first_articles(self):
+        """The first article of each file, decoded before anything is written"""
+        for article, data in self.articles:
+            if article.data_begin == 0:
+                article.lowest_partnum = True
+                body, crc = sabctools.yenc_encode(data)
+                size = len(self.volumes[article.nzf.filename])
+                decoder = sabctools.Decoder(1024 * 1024)
+                response = (
+                    f"222 0 <{article.article}>\r\n\r\n"
+                    f"=ybegin part=1 line=128 size={size} name={article.nzf.filename}\r\n"
+                    f"=ypart begin=1 end={len(data)}\r\n"
+                ).encode()
+                response += body + f"\r\n=yend size={len(data)} part=1 pcrc32={crc:08x}\r\n.\r\n".encode()
+                memoryview(decoder)[: len(response)] = response
+                decoder.process(len(response))
+                assert decode_yenc(article, next(decoder)) == data
+
     def extracted(self, names: Iterable[str]) -> list[str]:
         """Where members of these names are extracted to, sorted"""
         return sorted(os.path.normpath(os.path.join(self.extraction_path, name)) for name in names)
@@ -263,6 +283,17 @@ def assembler(tmp_path, monkeypatch):
         del sabnzbd.Downloader
         del sabnzbd.ArticleCache
         del sabnzbd.Assembler
+
+
+@pytest.fixture
+def password_file(tmp_path, monkeypatch):
+    def write(*passwords: str):
+        path = os.path.join(tmp_path, "passwords.txt")
+        with open(path, "w") as file:
+            file.write("\n".join(passwords))
+        monkeypatch.setattr(cfg.password_file, "get_path", lambda: path)
+
+    return write
 
 
 @pytest.fixture
@@ -337,6 +368,26 @@ class TestDuringDownload:
 
         assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == []
+
+    @pytest.mark.parametrize("first_volume", [0, 2])
+    @pytest.mark.parametrize("encrypt_headers", [False, True])
+    def test_an_encrypted_stored_set_is_extracted_with_a_password_from_the_password_file(
+        self, tmp_path, password_file, encrypt_headers, first_volume
+    ):
+        volumes = build_set(os.path.join(tmp_path, "made"), MEMBERS, password="secret", encrypt_headers=encrypt_headers)
+        names = list(volumes)
+        download = Download(
+            tmp_path, {name: volumes[name] for name in names[first_volume:] + names[:first_volume]}, article_size=1000
+        )
+        password_file("wrong", "secret", "other")
+
+        download.decode_first_articles()
+        download.write(download.shuffled())
+        download.finish_files()
+
+        assert tree(download.extraction_path) == MEMBERS
+        assert os.listdir(download.nzo.download_path) == []
+        assert download.nzo.correct_password == "secret"
 
     def test_a_set_the_par2_renames_once_its_first_volume_is_written_is_extracted_as_one(self, tmp_path, expected):
         volumes = build_set(os.path.join(tmp_path, "made"), MEMBERS)
@@ -443,6 +494,18 @@ class TestNotMapped:
         download.nzo.unpack = False
         self.written_as_plain_files(download)
 
+    @pytest.mark.usefixtures("mapped_on")
+    @pytest.mark.parametrize("version, encrypt_headers", [("rar50", False), ("rar50", True), ("rar29", False)])
+    def test_a_set_no_password_is_known_to_fit(self, tmp_path, password_file, version, encrypt_headers):
+        volumes = build_set(
+            os.path.join(tmp_path, "made"), MEMBERS, password="secret", encrypt_headers=encrypt_headers, version=version
+        )
+        download = Download(tmp_path, volumes)
+        password_file("wrong", "other")
+        download.decode_first_articles()
+        self.written_as_plain_files(download)
+        assert download.nzo.correct_password is None
+
 
 @pytest.mark.usefixtures("mapped_on", "assembler")
 class TestPostProcessing:
@@ -480,6 +543,38 @@ class TestPostProcessing:
         assert sorted(newfiles) == download.extracted(compressible)
         assert tree(download.extraction_path) == expected(download.volumes)
         assert os.listdir(download.nzo.download_path) == []
+
+    @pytest.mark.parametrize("encrypt_headers", [False, True])
+    def test_a_set_mapped_without_its_password_is_unpacked_with_one_from_the_password_file(
+        self, tmp_path, password_file, encrypt_headers
+    ):
+        volumes = build_set(os.path.join(tmp_path, "made"), MEMBERS, password="secret", encrypt_headers=encrypt_headers)
+        password_file("wrong", "secret")
+        download = self.downloaded(tmp_path, volumes)
+
+        error, newfiles = unpacker(download.nzo, download.extraction_path, False)
+
+        assert not error
+        assert sorted(newfiles) == download.extracted(MEMBERS)
+        assert tree(download.extraction_path) == MEMBERS
+        assert os.listdir(download.nzo.download_path) == []
+
+    def test_a_set_found_to_need_a_password_after_a_member_is_left_as_volumes_with_no_members(self, tmp_path):
+        plain, encrypted = (
+            build_set(os.path.join(tmp_path, name), {name: MEMBERS["one.bin"]}, volume_size=None, password=password)[
+                "set.part01.rar"
+            ]
+            for name, password in (("plain.bin", None), ("encrypted.bin", "secret"))
+        )
+        # The signature, the main header's CRC32 and its one-byte size, then the member up to the 8-byte end block
+        start = 8 + 4 + 1 + plain[12]
+        volumes = {"set.part01.rar": plain[:-8] + encrypted[start:]}
+
+        download = self.downloaded(tmp_path, volumes)
+
+        assert tree(download.nzo.download_path) == volumes
+        assert tree(download.extraction_path) == {}
+        assert not download.nzo.mapped_sets.sets
 
     def test_a_file_named_as_a_volume_that_is_no_part_of_the_set_is_kept(self, tmp_path, expected):
         volumes = build_set(os.path.join(tmp_path, "made"), MEMBERS)

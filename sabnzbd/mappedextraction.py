@@ -30,8 +30,8 @@ import rars
 import sabnzbd.cfg as cfg
 from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes
 from sabnzbd.constants import MAPPED_FILE, MAPPED_VOLUME_COPY_SIZE
-from sabnzbd.filesystem import load_data, remove_all
-from sabnzbd.misc import format_time_string
+from sabnzbd.filesystem import load_data, remove_all, remove_file
+from sabnzbd.misc import format_time_string, get_all_passwords
 from sabnzbd.nzb import NzbFile, NzbObject
 from sabnzbd.postproc import get_complete_directory, prepare_extraction_path
 
@@ -91,8 +91,10 @@ class MappedSets:
         self.lock = threading.Lock()
         # The set of each file by the name it was posted with, by nzf_id
         self.setnames = setnames
-        # Sets decided on when their first file was written
+        # Sets decided on, when their first file was written or once no password fitted
         self.decided: set[str] = set()
+        # Sets whose passwords were checked
+        self.checked: set[str] = set()
         self.sets: dict[str, MappedSet] = {}
         # Sets whose members all verified, as (volumes, files) like Direct Unpack's
         self.finished: dict[str, tuple[list[str], list[str]]] = {}
@@ -143,6 +145,34 @@ def find_sets(nzo: NzbObject):
         nzo.mapped_sets = MappedSets(
             nzo, {nzf.nzf_id: setname for nzf in nzo.files if (setname := analyze_rar_filename(nzf.filename)[0])}
         )
+
+
+def check_password(nzf: NzbFile, data: bytearray):
+    """Find the password of the file's set from the headers in its first article. A set that none of
+    the job's passwords is proven to fit is not mapped, and its plain volumes are left to unpacking."""
+    nzo = nzf.nzo
+    if not (mapped := nzo.mapped_sets) or not (setname := mapped.setnames.get(nzf.nzf_id)):
+        return
+
+    with mapped.lock:
+        if setname in mapped.checked or setname in mapped.decided:
+            return
+        try:
+            check = rars.check_password(data, [], allow_truncated=True)
+            if check.needs_password:
+                passwords = [password for password in get_all_passwords(nzo) if password]
+                check = rars.check_password(data, passwords, allow_truncated=True)
+        except rars.Error as error:
+            logging.info("Could not check %s for a password: %s", nzf.filename, error)
+            return
+
+        mapped.checked.add(setname)
+        if check.correct:
+            logging.info('Password "%s" matches for RAR set %s', check.correct, setname)
+            nzo.correct_password = check.correct
+        elif check.needs_password:
+            logging.info("Not mapping RAR set %s, none of the passwords is known to fit", setname)
+            mapped.decided.add(setname)
 
 
 def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
@@ -242,8 +272,8 @@ def hand_over(nzo: NzbObject, setname: str, mapped_set: MappedSet, files: list[s
 
 def finish(nzo: NzbObject):
     """Tell each mapped set nothing more is coming. A set whose members all verified is
-    handed to unpacking as finished, one that stopped before writing any member is left as
-    plain volume files to unpack."""
+    handed to unpacking as finished, one that stopped before writing any member or needs another
+    password is left as plain volume files to unpack."""
     if not (mapped := nzo.mapped_sets):
         return
 
@@ -256,12 +286,15 @@ def finish(nzo: NzbObject):
             status = mapped_set.collect_events(nzo)
             if status.state is rars.MappedSetState.COMPLETE:
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
-            elif not mapped_set.wrote_member:
-                logging.info("Mapped extraction of %s wrote no member, unpacking its volumes", setname)
+            elif status.state is rars.MappedSetState.NEEDS_PASSWORD or not mapped_set.wrote_member:
+                logging.info("Mapped extraction of %s ended as %s, unpacking its volumes", setname, status.state.value)
                 for nzf in mapped_set.nzfs:
                     if not os.path.exists(nzf.filepath):
                         write_volume_file(nzf.mapped_volume, nzf.filepath)
                 mapped_set.extraction.close(remove=True)
+                for member in status.members:
+                    if member.path and not os.path.isdir(member.path):
+                        remove_file(os.fspath(member.path))
                 for nzf in mapped_set.nzfs:
                     nzf.mapped_volume = None
                 del mapped.sets[setname]
