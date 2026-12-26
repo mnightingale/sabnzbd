@@ -177,6 +177,18 @@ def check_password(nzf: NzbFile, data: bytearray):
             mapped.decided.add(setname)
 
 
+def open_extraction(nzo: NzbObject, directory: str) -> rars.MappedExtraction:
+    # Bytes that wait to be placed go to disk, as the article cache's memory is not theirs
+    return rars.MappedExtraction(
+        directory,
+        nzo.admin_path,
+        password=nzo.correct_password or nzo.password or None,
+        hold_budget=0,
+        restore_times=not cfg.ignore_unrar_dates(),
+        restore_modes=False,
+    )
+
+
 def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
     """The mapped volume to write the file through, when the name it was posted with places it in a mapped set"""
     if nzf.mapped_volume is not None:
@@ -207,13 +219,7 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
 
             logging.info("Mapping RAR set %s of %s into %s", setname, nzo.final_name, directory)
             mapped_set = mapped.sets[setname] = MappedSet(setname)
-            mapped_set.extraction = rars.MappedExtraction(
-                directory,
-                nzo.admin_path,
-                password=nzo.correct_password or nzo.password or None,
-                restore_times=not cfg.ignore_unrar_dates(),
-                restore_modes=False,
-            )
+            mapped_set.extraction = open_extraction(nzo, directory)
 
         nzf.mapped_volume = mapped_set.extraction.volume(nzf.filepath, size=nzf.file_size)
         if nzf.file_size:
@@ -412,13 +418,7 @@ def reopen(nzo: NzbObject):
                 if mapped_set.files is not None:
                     mapped_set.extraction = rars.MappedExtraction(nzo.admin_path, nzo.admin_path)
                 else:
-                    mapped_set.extraction = rars.MappedExtraction(
-                        nzo.unpack_dir_info[0],
-                        nzo.admin_path,
-                        password=nzo.correct_password or nzo.password or None,
-                        restore_times=not cfg.ignore_unrar_dates(),
-                        restore_modes=False,
-                    )
+                    mapped_set.extraction = open_extraction(nzo, nzo.unpack_dir_info[0])
                 for nzf, hint, size in volumes:
                     nzf.mapped_volume = mapped_set.extraction.volume(nzf.filepath, name_hint=hint, size=size)
                     nzf.mapped_volume.close()
