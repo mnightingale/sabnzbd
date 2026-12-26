@@ -184,6 +184,8 @@ class Assembler(Thread):
 
                 if (volume := sabnzbd.mappedextraction.volume_for(nzf)) is not None:
                     writer = sabctools.FileWriter(target=volume)
+                    # The volume's journal stays open no longer than a file would
+                    weakref.finalize(writer, volume.close).atexit = False
                 else:
                     writer = sabctools.FileWriter(nzf.filepath)
                 self.writers[nzf.nzf_id] = writer

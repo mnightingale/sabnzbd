@@ -544,6 +544,15 @@ class TestCompressed:
         mappedextraction.finish(download.nzo)
         self.assert_extracted(download)
 
+    @mock.patch("sabnzbd.assembler.ASSEMBLER_MAX_IDLE_WRITERS", 2)
+    def test_volumes_that_have_only_begun_to_arrive_are_not_all_kept_open(self, tmp_path):
+        download = self.downloading(tmp_path)
+        firsts = [(article, data) for article, data in download.articles if article.data_begin == 0]
+
+        download.write(firsts)
+
+        assert open_journals(download.nzo.admin_path) == [nzf.filename for nzf in download.nzfs[-2:]]
+
     def test_a_set_whose_later_volumes_arrive_first_is_extracted(self, tmp_path):
         download = self.downloading(tmp_path)
         download.write(download.shuffled())
