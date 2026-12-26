@@ -20,6 +20,7 @@ tests.test_mappedextraction - RAR sets extracted while they download
 """
 
 import array
+import errno
 import glob
 import hashlib
 import io
@@ -505,6 +506,44 @@ class TestNotMapped:
         download.decode_first_articles()
         self.written_as_plain_files(download)
         assert download.nzo.correct_password is None
+
+
+@pytest.mark.usefixtures("mapped_on", "assembler")
+class TestVolumeDone:
+    @pytest.fixture(autouse=True)
+    def downloader(self, assembler):
+        sabnzbd.Downloader = SimpleNamespace(paused=True, pause=mock.Mock())
+
+    def finish(self, download: Download, *nzfs: NzbFile):
+        """What the assembler thread does once all articles of these files are in"""
+        for nzf in nzfs:
+            sabnzbd.Assembler.process(download.nzo, nzf, file_done=True)
+        sabnzbd.Assembler.stop()
+        sabnzbd.Assembler.run()
+        assert sabnzbd.Assembler.queue.empty()
+
+    def test_a_volume_that_finishes_as_its_job_is_deleted_is_ignored(self, tmp_path, caplog):
+        download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), MEMBERS))
+        download.write(download.articles)
+        mappedextraction.close(download.nzo, remove=True, discard=True)
+        download.nzo.removed_from_queue = True
+
+        self.finish(download, *download.nzfs)
+
+        assert "Fatal error in Assembler" not in caplog.text
+
+    def test_a_compressed_volume_that_can_not_be_written_is_left_to_post_processing(self, tmp_path):
+        volumes = build_set(os.path.join(tmp_path, "made"), {"text.txt": b"compressible text " * 5000}, level=3)
+        download = Download(tmp_path, volumes)
+        download.write(download.articles)
+
+        with mock.patch.object(rars.MappedVolume, "read", side_effect=OSError(errno.ENOSPC, "No space left")):
+            self.finish(download, *download.nzfs)
+
+        sabnzbd.Downloader.pause.assert_called()
+        assert tree(download.nzo.download_path) == {}
+        mappedextraction.finish(download.nzo)
+        assert tree(download.nzo.download_path) == volumes
 
 
 @pytest.mark.usefixtures("mapped_on", "assembler")

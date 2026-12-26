@@ -27,10 +27,11 @@ from typing import Optional
 
 import rars
 
+import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes
 from sabnzbd.constants import MAPPED_FILE, MAPPED_VOLUME_COPY_SIZE
-from sabnzbd.filesystem import load_data, remove_all, remove_file
+from sabnzbd.filesystem import clip_path, load_data, remove_all, remove_file
 from sabnzbd.misc import format_time_string, get_all_passwords
 from sabnzbd.nzb import NzbFile, NzbObject
 from sabnzbd.postproc import get_complete_directory, prepare_extraction_path
@@ -224,24 +225,39 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
 def write_volume_file(volume: rars.MappedVolume, path: str):
     """Write a mapped volume's bytes, kept in its journal, out as a plain volume file"""
     size = volume.size
-    with open(path, "wb") as file:
-        for offset in range(0, size, MAPPED_VOLUME_COPY_SIZE):
-            file.write(volume.read(offset, min(MAPPED_VOLUME_COPY_SIZE, size - offset)))
+    try:
+        with open(path, "wb") as file:
+            for offset in range(0, size, MAPPED_VOLUME_COPY_SIZE):
+                file.write(volume.read(offset, min(MAPPED_VOLUME_COPY_SIZE, size - offset)))
+    except (OSError, ValueError):
+        if os.path.exists(path):
+            remove_file(path)
+        raise
     volume.close()
 
 
 def file_done(nzo: NzbObject, nzf: NzbFile) -> bool:
     """Collect the events of a finished file's mapped set. False once the set stopped before
     writing any member, as for a compressed set, whose volume is then written out as a plain volume."""
-    with nzo.mapped_sets.lock:
-        mapped_set = nzo.mapped_sets.sets[nzo.mapped_sets.setnames[nzf.nzf_id]]
-        if mapped_set.files is not None:
-            return True
-        status = mapped_set.collect_events(nzo)
-        if not status.stop or mapped_set.wrote_member:
-            return True
-    write_volume_file(nzf.mapped_volume, nzf.filepath)
-    return False
+    try:
+        with nzo.mapped_sets.lock:
+            mapped_set = nzo.mapped_sets.sets[nzo.mapped_sets.setnames[nzf.nzf_id]]
+            if mapped_set.files is not None:
+                return True
+            status = mapped_set.collect_events(nzo)
+            if not status.stop or mapped_set.wrote_member:
+                return True
+        write_volume_file(nzf.mapped_volume, nzf.filepath)
+        return False
+    except ValueError:
+        logging.debug("Mapped set of %s was closed, its job was removed", nzf.filepath)
+    except OSError:
+        # Written out once post-processing starts instead
+        logging.info("Could not write %s", nzf.filepath, exc_info=True)
+        if not nzo.pp_or_finished:
+            logging.error(T("Disk error on creating file %s"), clip_path(nzf.filepath))
+            sabnzbd.Downloader.pause()
+    return True
 
 
 def progress(nzo: NzbObject) -> Optional[str]:
