@@ -247,6 +247,8 @@ class PostProcessor(Thread):
             if nzo.nzo_id in nzo_ids:
                 nzo.abort_direct_unpacker()
                 sabnzbd.par2repair.cancel(nzo)
+                # Ends those still being decoded
+                sabnzbd.mappedextraction.close(nzo)
                 if nzo.rar_cancellation:
                     nzo.rar_cancellation.cancel()
                 if nzo.pp_active:
