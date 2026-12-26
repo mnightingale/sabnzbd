@@ -597,9 +597,9 @@ def process_job(nzo: NzbObject) -> bool:
                 all_ok = False
                 unwanted_failed = True
 
-            # Give destination its final name, a failed job's mapped sets keep theirs for a retry
-            if not all_ok and sabnzbd.mappedextraction.in_progress(nzo):
-                workdir_complete = tmp_workdir_complete
+            # Give destination its final name
+            if not all_ok and (kept := sabnzbd.mappedextraction.keep_failed(nzo, newfiles)):
+                workdir_complete, newfiles = kept
             elif cfg.folder_rename() and tmp_workdir_complete and not one_folder:
                 if not all_ok:
                     # Rename failed folders so they are easy to recognize
@@ -723,6 +723,8 @@ def process_job(nzo: NzbObject) -> bool:
         # Be aware that series/generic/date sorting may move a single file into a folder containing other files
         workdir_complete = one_file_or_folder(workdir_complete)
         workdir_complete = os.path.normpath(workdir_complete)
+        # No longer the job's to delete
+        nzo.unpack_dir_info = None
 
     # Clean up the NZO data
     try:

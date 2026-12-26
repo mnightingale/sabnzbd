@@ -32,7 +32,7 @@ import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes, test_disk_performance
 from sabnzbd.constants import MAPPED_FILE, MAPPED_VOLUME_COPY_SIZE
-from sabnzbd.filesystem import clip_path, load_data, remove_all, remove_file
+from sabnzbd.filesystem import clip_path, get_unique_dir, load_data, remove_all, remove_file, renamer
 from sabnzbd.misc import format_time_string, get_all_passwords
 from sabnzbd.nzb import NzbFile, NzbObject
 from sabnzbd.postproc import get_complete_directory, prepare_extraction_path
@@ -186,8 +186,8 @@ class MappedSets:
                     if nzf.preallocated:
                         size = nzf.file_size
                     with nzf.lock:
-                        offsets = [(article.data_begin, article.data_size) for article in nzf.decodetable]
-                    volumes.append((nzf.filename, mapped_set.hints[nzf.nzf_id], size, offsets))
+                        pieces = [(article.data_begin, article.data_size, article.crc32) for article in nzf.decodetable]
+                    volumes.append((nzf.filename, mapped_set.hints[nzf.nzf_id], size, pieces))
                 sets[setname] = {"start": mapped_set.start, "files": mapped_set.files, "volumes": volumes}
             return {
                 "setnames": dict(self.setnames),
@@ -509,15 +509,20 @@ def reopen(nzo: NzbObject):
         mapped.decided = state["decided"]
         if state["unpack_dir_info"]:
             tmp_workdir_complete, workdir_complete, one_folder, marker_file = state["unpack_dir_info"]
-            file_sorter = get_complete_directory(nzo)[1]
-            nzo.unpack_dir_info = (tmp_workdir_complete, workdir_complete, file_sorter, one_folder, marker_file)
+            if os.path.isdir(tmp_workdir_complete):
+                file_sorter = get_complete_directory(nzo)[1]
+                nzo.unpack_dir_info = (tmp_workdir_complete, workdir_complete, file_sorter, one_folder, marker_file)
 
         for setname, saved_set in state["sets"].items():
             mapped_set = MappedSet(setname)
             mapped_set.start = saved_set["start"]
             mapped_set.files = saved_set["files"]
+            if mapped_set.files is not None and not all(map(os.path.exists, mapped_set.files)):
+                logging.info("What mapped set %s extracted is gone, downloading it again", setname)
+                mapped_set.files = None
             volumes = []
-            for filename, hint, size, offsets in saved_set["volumes"]:
+            crcs = {}
+            for filename, hint, size, pieces in saved_set["volumes"]:
                 if not (nzf := by_name.get(filename) or by_name.get(nzo.renames.get(filename))):
                     logging.info("No file %s left for mapped set %s", filename, setname)
                     continue
@@ -529,11 +534,12 @@ def reopen(nzo: NzbObject):
                     nzo.filenames.add(filename)
                 if not nzf.import_finished:
                     nzf.finish_import()
-                if len(offsets) == len(nzf.decodetable):
-                    for article, (data_begin, data_size) in zip(nzf.decodetable, offsets):
+                if len(pieces) == len(nzf.decodetable):
+                    for article, (data_begin, data_size, crc) in zip(nzf.decodetable, pieces):
                         if article.data_begin is None:
                             article.data_begin = data_begin
-                            article.data_size = data_size
+                            article.data_size = article.decoded_size = data_size
+                            crcs[article] = crc
                 mapped.setnames[nzf.nzf_id] = setname
                 mapped_set.nzfs.append(nzf)
                 mapped_set.hints[nzf.nzf_id] = hint
@@ -545,7 +551,7 @@ def reopen(nzo: NzbObject):
                 if mapped_set.files is not None:
                     mapped_set.extraction = rars.MappedExtraction(nzo.admin_path, nzo.admin_path)
                 else:
-                    mapped_set.extraction = open_extraction(nzo, nzo.unpack_dir_info[0])
+                    mapped_set.extraction = open_extraction(nzo, prepare_extraction_path(nzo)[0])
                 for nzf, hint, size in volumes:
                     nzf.mapped_volume = mapped_set.extraction.volume(nzf.filepath, name_hint=hint, size=size)
                     nzf.mapped_volume.close()
@@ -558,10 +564,14 @@ def reopen(nzo: NzbObject):
                 for nzf, _, _ in volumes:
                     nzf.mapped_volume = None
                     nzf.preallocated = False
-            if mapped_set.files is not None:
-                continue
 
             for nzf, _, _ in volumes:
+                if mapped_set.files is not None:
+                    # Extracted in full, only a retry has anything left to download
+                    for article in list(nzf.articles):
+                        article.crc32 = crcs.get(article)
+                        kept_articles.append(article)
+                    continue
                 received = []
                 if nzf.mapped_volume is not None:
                     for start, length in sorted(nzf.mapped_volume.received()):
@@ -580,21 +590,14 @@ def reopen(nzo: NzbObject):
                         article.crc32 = None
                         nzf.assembled = False
                     elif kept and not article.on_disk and article in nzf.articles:
+                        article.crc32 = crcs.get(article)
                         kept_articles.append(article)
-            if mapped_set.extraction is not None:
+            if mapped_set.extraction is not None and mapped_set.files is None:
                 mapped_set.collect_events(nzo)
 
     for article in kept_articles:
         article.on_disk = True
         nzo.remove_article(article, True)
-
-
-def in_progress(nzo: NzbObject) -> bool:
-    """A mapped set of the job is not extracted in full yet"""
-    if mapped := nzo.mapped_sets:
-        with mapped.lock:
-            return any(mapped_set.files is None for mapped_set in mapped.sets.values())
-    return False
 
 
 def restore(nzo: NzbObject):
@@ -625,6 +628,38 @@ def close(nzo: NzbObject, remove: bool = False, discard: bool = False):
                     remove_all(directory, recursive=True)
                 except OSError:
                     logging.info("Failed to remove %s", directory, exc_info=True)
+
+
+def keep_failed(nzo: NzbObject, newfiles: list[str]) -> Optional[tuple[str, list[str]]]:
+    """Give the extraction folder of a failed job its failed name, for a retry to carry on from, as its
+    mapped sets are the only copy of their data. Returns the folder and the new paths of the files,
+    None when there is no mapped set or no job folder."""
+    if not nzo.mapped_sets or not nzo.mapped_sets.sets or not nzo.unpack_dir_info:
+        return None
+    directory, workdir_complete, file_sorter, one_folder, marker_file = nzo.unpack_dir_info
+    if one_folder:
+        return None
+
+    failed = directory.replace("_UNPACK_", "_FAILED_")
+    if not cfg.folder_rename() or failed == directory:
+        return directory, newfiles
+
+    # Windows does not rename a folder with files open in it
+    close(nzo)
+    failed = get_unique_dir(failed, create_dir=False)
+    try:
+        renamer(directory, failed)
+    except Exception:
+        logging.error(T('Error renaming "%s" to "%s"'), clip_path(directory), clip_path(failed))
+        logging.info("Traceback: ", exc_info=True)
+        return directory, newfiles
+
+    nzo.unpack_dir_info = (failed, workdir_complete, file_sorter, one_folder, marker_file)
+    with nzo.mapped_sets.lock:
+        for mapped_set in nzo.mapped_sets.sets.values():
+            if mapped_set.files is not None:
+                mapped_set.files = [path.replace(directory, failed, 1) for path in mapped_set.files]
+    return failed, [path.replace(directory, failed, 1) for path in newfiles]
 
 
 def discard(nzo: NzbObject):

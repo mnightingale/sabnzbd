@@ -42,7 +42,7 @@ import sabctools
 
 import sabnzbd
 import sabnzbd.cfg as cfg
-from sabnzbd import mappedextraction, par2repair
+from sabnzbd import mappedextraction, par2repair, postproc
 from sabnzbd.assembler import Assembler
 from sabnzbd.constants import Status
 from sabnzbd.decoder import decode_yenc
@@ -1156,6 +1156,144 @@ class TestRepair:
         self.unpacked(download)
         assert tree(download.extraction_path) == expected
         assert os.listdir(download.nzo.download_path) == []
+
+    def process_job(self, nzo: NzbObject, failed: Optional[str] = None) -> str:
+        """Post-process a job, that failed to verify or to unpack if given, returns the folder history gets"""
+        nzo.final_name = "job"
+        nzo.fail_msg = ""
+        nzo.pp_active = nzo.repair = nzo.delete = True
+        nzo.finished_files = list(nzo.files_table.values())
+
+        def unpack(*args):
+            error, newfiles = unpacker(*args)
+            return error or failed == "unpack", newfiles
+
+        with (
+            mock.patch.multiple(
+                postproc,
+                parring=lambda nzo: (failed == "verify", False),
+                unpacker=unpack,
+                try_alt_nzb=mock.DEFAULT,
+                notifier=mock.DEFAULT,
+                history_updated=mock.DEFAULT,
+            ),
+            mock.patch.object(sabnzbd, "NzbQueue", create=True),
+            mock.patch.object(sabnzbd, "db_pool", create=True) as db_pool,
+        ):
+            postproc.process_job(nzo)
+        history_db = db_pool.connection.return_value.__enter__.return_value
+        return history_db.add_history_db.call_args.args[1]
+
+    @pytest.fixture
+    def complete_dir(self, tmp_path, monkeypatch) -> str:
+        path = os.path.join(tmp_path, "complete")
+        sorter = SimpleNamespace(sorter_active=False)
+        monkeypatch.setattr(mappedextraction, "get_complete_directory", lambda nzo: (path, sorter, True))
+        monkeypatch.setattr(postproc, "get_complete_directory", lambda nzo: (path, sorter, True))
+        monkeypatch.setattr(postproc, "points_into_program_dir", lambda *args, **kwargs: False)
+        monkeypatch.setattr(cfg.deobfuscate_final_filenames, "get", lambda: False)
+        return path
+
+    def failed_job(self, tmp_path, complete_dir, failed: Optional[str], missing: int = 0) -> tuple[Download, str]:
+        """A job that failed with all but the last articles, returns the folder history gets"""
+        download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), MEMBERS))
+        sorter = SimpleNamespace(sorter_active=False)
+        final_path = os.path.join(complete_dir, "job")
+        if not cfg.folder_rename():
+            os.rename(download.extraction_path, final_path)
+            download.extraction_path = final_path
+        download.nzo.unpack_dir_info = (download.extraction_path, final_path, sorter, False, None)
+        articles = in_order(download.articles)
+        for article, _ in articles[len(articles) - missing :]:
+            article.failed = True
+        download.write(articles[: len(articles) - missing])
+        download.finish_files()
+        return download, self.process_job(download.nzo, failed)
+
+    def retry(self, download: Download) -> tuple[NzbObject, int]:
+        """Retry the job and download what it still needs, returns the number of articles that was"""
+        sabnzbd.Assembler = Assembler()
+        pieces = {(article.nzf.filename, article.data_begin): data for article, data in download.articles}
+        nzo = self.retried(download)
+        fetched = []
+        for nzf in nzo.files_table.values():
+            nzf.file_size = len(download.volumes[nzf.filename])
+            offset = 0
+            for article in nzf.decodetable:
+                data = pieces[nzf.filename, offset]
+                article.data_begin = offset
+                article.data_size = article.decoded_size = len(data)
+                offset += len(data)
+                if not article.on_disk:
+                    fetched.append((article, data))
+        download.fetch(fetched)
+        return nzo, len(fetched)
+
+    @pytest.mark.parametrize("ignore_samples", [False, True])
+    @pytest.mark.parametrize("failed, missing", [("verify", 0), ("verify", 9), ("unpack", 0), ("unpack", 9)])
+    def test_a_failed_job_is_kept_for_a_retry_to_carry_on_from(
+        self, tmp_path, monkeypatch, complete_dir, failed, missing, ignore_samples
+    ):
+        monkeypatch.setattr(cfg.ignore_samples, "get", lambda: ignore_samples)
+        download, storage = self.failed_job(tmp_path, complete_dir, failed, missing)
+
+        assert download.nzo.status == Status.FAILED
+        assert os.listdir(complete_dir) == ["_FAILED_job"]
+        assert storage == os.path.join(complete_dir, "_FAILED_job")
+        assert os.path.exists(os.path.join(storage, "one.bin"))
+
+        nzo, fetched = self.retry(download)
+        assert fetched == missing
+        storage = self.process_job(nzo)
+
+        assert nzo.status == Status.COMPLETED
+        assert os.listdir(complete_dir) == ["job"]
+        assert storage == os.path.join(complete_dir, "job")
+        assert tree(storage) == MEMBERS
+        # What the quick check compares with the par2
+        for nzf in nzo.files_table.values():
+            nzf.finalize_crc32()
+            assert nzf.crc32 == crc32(download.volumes[nzf.filename])
+
+    @pytest.mark.parametrize("missing", [0, 9])
+    def test_a_retry_without_the_failed_folder_downloads_everything_again(self, tmp_path, complete_dir, missing):
+        download, storage = self.failed_job(tmp_path, complete_dir, "verify", missing)
+        shutil.rmtree(storage)
+
+        nzo, fetched = self.retry(download)
+        # The journals of an unfinished set still have the articles that are all headers
+        assert fetched >= len(download.articles) - len(VOLUMES)
+        self.process_job(nzo)
+
+        assert nzo.status == Status.COMPLETED
+        assert os.listdir(complete_dir) == ["job"]
+        assert tree(os.path.join(complete_dir, "job")) == MEMBERS
+
+    @pytest.mark.parametrize("folder_rename", [False, True])
+    def test_a_completed_job_cancelled_at_the_last_moment_keeps_its_files(
+        self, tmp_path, monkeypatch, complete_dir, folder_rename
+    ):
+        monkeypatch.setattr(cfg.folder_rename, "get", lambda: folder_rename)
+        set_action_line = NzbObject.set_action_line
+
+        def cancelled(nzo, action=None, msg=None):
+            set_action_line(nzo, action, msg)
+            nzo.pp_active = nzo.status != Status.RUNNING
+
+        monkeypatch.setattr(NzbObject, "set_action_line", cancelled)
+        monkeypatch.setattr(postproc, "make_script_path", lambda script: "script")
+        monkeypatch.setattr(postproc, "external_processing", lambda *args: ("", 0))
+        _, storage = self.failed_job(tmp_path, complete_dir, None)
+
+        assert tree(storage) == MEMBERS
+
+    def test_a_retry_that_fails_again_keeps_the_folder(self, tmp_path, complete_dir):
+        download, storage = self.failed_job(tmp_path, complete_dir, "verify")
+        nzo, _ = self.retry(download)
+
+        assert self.process_job(nzo, "verify") == storage
+        assert os.listdir(complete_dir) == ["_FAILED_job"]
+        assert tree(storage) == MEMBERS
 
     def test_a_healthy_set_restarted_before_post_processing_is_verified_and_handed_over(self, tmp_path, expected):
         download = Download(tmp_path, fixture_files(*VOLUMES), block_size=PAR2_BLOCK_SIZE)
