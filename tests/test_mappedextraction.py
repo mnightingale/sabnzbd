@@ -20,6 +20,7 @@ tests.test_mappedextraction - RAR sets extracted while they download
 """
 
 import array
+import errno
 import glob
 import hashlib
 import io
@@ -43,6 +44,7 @@ import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd import mappedextraction, par2repair
 from sabnzbd.assembler import Assembler
+from sabnzbd.constants import Status
 from sabnzbd.decoder import decode_yenc
 from sabnzbd.filesystem import RestrictedUnpickler
 from sabnzbd.newsunpack import par2_repair, unpacker
@@ -467,6 +469,110 @@ class TestNotMapped:
         download.decode_first_articles()
         self.written_as_plain_files(download)
         assert download.nzo.correct_password is None
+
+
+@pytest.mark.usefixtures("mapped_on", "assembler")
+class TestVolumeDone:
+    @pytest.fixture(autouse=True)
+    def queue(self, assembler, monkeypatch):
+        sabnzbd.Downloader = SimpleNamespace(paused=True, pause=mock.Mock())
+        queue = SimpleNamespace(end_job=mock.Mock())
+        monkeypatch.setattr(sabnzbd, "NzbQueue", queue, raising=False)
+        return queue
+
+    def finish(self, download: Download, *nzfs: NzbFile):
+        """What the assembler thread does once all articles of these files are in"""
+        for nzf in nzfs:
+            sabnzbd.Assembler.process(download.nzo, nzf, file_done=True)
+        sabnzbd.Assembler.stop()
+        sabnzbd.Assembler.run()
+        assert sabnzbd.Assembler.queue.empty()
+
+    def first_volume_done(self, download: Download):
+        first = download.nzo.files[0]
+        download.write([(article, data) for article, data in download.articles if article.nzf is first])
+        self.finish(download, first)
+
+    @pytest.mark.config({"unwanted_extensions": ["exe"], "action_on_unwanted_extensions": 1})
+    def test_an_unwanted_member_pauses_the_job_at_its_first_volume(self, tmp_path, queue):
+        members = {"setup.exe": MEMBERS["dir/two.bin"], **MEMBERS}
+        download = Download(tmp_path, build_set(members))
+
+        self.first_volume_done(download)
+
+        assert download.nzo.unwanted_ext == 1
+        assert download.nzo.status == Status.PAUSED
+        queue.end_job.assert_not_called()
+
+        # Resumed by the user, who wants it after all
+        download.nzo.resume()
+        download.write([(article, data) for article, data in download.articles if not article.on_disk])
+        self.finish(download, *download.nzo.files[1:])
+
+        assert download.nzo.status != Status.PAUSED
+        assert tree(download.extraction_path) == members
+
+    @pytest.mark.config({"unwanted_extensions": ["exe"], "action_on_unwanted_extensions": 2})
+    def test_an_unwanted_member_aborts_the_job_and_leaves_nothing_extracted(self, tmp_path, queue):
+        members = {"setup.exe": MEMBERS["dir/two.bin"], **MEMBERS}
+        download = Download(tmp_path, build_set(members))
+
+        self.first_volume_done(download)
+
+        queue.end_job.assert_called_once_with(download.nzo)
+        assert download.nzo.fail_msg
+        assert not os.path.exists(download.extraction_path)
+        assert glob.glob(os.path.join(download.nzo.admin_path, "*.rars-*")) == []
+
+        # Volumes that finished before the job ended
+        self.finish(download, *download.nzo.files[1:])
+        queue.end_job.assert_called_once_with(download.nzo)
+        assert not os.path.exists(download.extraction_path)
+
+    @pytest.mark.config({"pause_on_pwrar": 1})
+    def test_a_rar_of_the_same_name_inside_pauses_the_job_as_encrypted(self, tmp_path):
+        download = Download(tmp_path, build_set({"set.rar": MEMBERS["one.bin"]}))
+
+        self.first_volume_done(download)
+
+        assert download.nzo.encrypted == 1
+        assert download.nzo.status == Status.PAUSED
+
+    @pytest.mark.config({"pause_on_pwrar": 1})
+    def test_a_set_whose_password_is_known_is_not_paused_as_encrypted(self, tmp_path, password_file):
+        members = {"password.txt": MEMBERS["dir/two.bin"], **MEMBERS}
+        volumes = build_set(members, password="secret", encrypt_headers=True)
+        download = Download(tmp_path, volumes)
+        password_file("secret")
+        download.decode_first_articles()
+
+        self.first_volume_done(download)
+
+        assert download.nzo.mapped_sets.sets
+        assert download.nzo.status != Status.PAUSED
+
+    def test_a_volume_that_finishes_as_its_job_is_deleted_is_ignored(self, tmp_path, caplog):
+        download = Download(tmp_path, build_set(MEMBERS))
+        download.write(download.articles)
+        mappedextraction.close(download.nzo, remove=True, discard=True)
+        download.nzo.removed_from_queue = True
+
+        self.finish(download, *download.nzo.files)
+
+        assert "Fatal error in Assembler" not in caplog.text
+
+    def test_a_compressed_volume_that_can_not_be_written_is_left_to_post_processing(self, tmp_path):
+        volumes = build_set({"text.txt": b"compressible text " * 5000}, level=3)
+        download = Download(tmp_path, volumes)
+        download.write(download.articles)
+
+        with mock.patch.object(rars.MappedVolume, "read", side_effect=OSError(errno.ENOSPC, "No space left")):
+            self.finish(download, *download.nzo.files)
+
+        sabnzbd.Downloader.pause.assert_called()
+        assert tree(download.nzo.download_path) == {}
+        mappedextraction.finish(download.nzo)
+        assert tree(download.nzo.download_path) == volumes
 
 
 @pytest.mark.usefixtures("mapped_on", "assembler")
