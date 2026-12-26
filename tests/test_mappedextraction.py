@@ -42,6 +42,7 @@ import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd import mappedextraction, par2repair
 from sabnzbd.assembler import Assembler
+from sabnzbd.constants import Status
 from sabnzbd.decoder import decode_yenc
 from sabnzbd.filesystem import RestrictedUnpickler
 from sabnzbd.newsunpack import par2_repair, unpacker
@@ -511,8 +512,11 @@ class TestNotMapped:
 @pytest.mark.usefixtures("mapped_on", "assembler")
 class TestVolumeDone:
     @pytest.fixture(autouse=True)
-    def downloader(self, assembler):
+    def queue(self, assembler, monkeypatch):
         sabnzbd.Downloader = SimpleNamespace(paused=True, pause=mock.Mock())
+        queue = SimpleNamespace(end_job=mock.Mock())
+        monkeypatch.setattr(sabnzbd, "NzbQueue", queue, raising=False)
+        return queue
 
     def finish(self, download: Download, *nzfs: NzbFile):
         """What the assembler thread does once all articles of these files are in"""
@@ -521,6 +525,69 @@ class TestVolumeDone:
         sabnzbd.Assembler.stop()
         sabnzbd.Assembler.run()
         assert sabnzbd.Assembler.queue.empty()
+
+    def first_volume_done(self, download: Download):
+        first = download.nzfs[0]
+        download.write([(article, data) for article, data in download.articles if article.nzf is first])
+        self.finish(download, first)
+
+    @pytest.mark.config({"unwanted_extensions": ["exe"], "action_on_unwanted_extensions": 1})
+    def test_an_unwanted_member_pauses_the_job_at_its_first_volume(self, tmp_path, queue):
+        members = {"setup.exe": MEMBERS["dir/two.bin"], **MEMBERS}
+        download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), members))
+
+        self.first_volume_done(download)
+
+        assert download.nzo.unwanted_ext == 1
+        assert download.nzo.status == Status.PAUSED
+        queue.end_job.assert_not_called()
+
+        # Resumed by the user, who wants it after all
+        download.nzo.resume()
+        download.write([(article, data) for article, data in download.articles if not article.on_disk])
+        self.finish(download, *download.nzfs[1:])
+
+        assert download.nzo.status != Status.PAUSED
+        assert tree(download.extraction_path) == members
+
+    @pytest.mark.config({"unwanted_extensions": ["exe"], "action_on_unwanted_extensions": 2})
+    def test_an_unwanted_member_aborts_the_job_and_leaves_nothing_extracted(self, tmp_path, queue):
+        members = {"setup.exe": MEMBERS["dir/two.bin"], **MEMBERS}
+        download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), members))
+
+        self.first_volume_done(download)
+
+        queue.end_job.assert_called_once_with(download.nzo)
+        assert download.nzo.fail_msg
+        assert not os.path.exists(download.extraction_path)
+        assert glob.glob(os.path.join(download.nzo.admin_path, "*.rars-*")) == []
+
+        # Volumes that finished before the job ended
+        self.finish(download, *download.nzfs[1:])
+        queue.end_job.assert_called_once_with(download.nzo)
+        assert not os.path.exists(download.extraction_path)
+
+    @pytest.mark.config({"pause_on_pwrar": 1})
+    def test_a_rar_of_the_same_name_inside_pauses_the_job_as_encrypted(self, tmp_path):
+        download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), {"set.rar": MEMBERS["one.bin"]}))
+
+        self.first_volume_done(download)
+
+        assert download.nzo.encrypted == 1
+        assert download.nzo.status == Status.PAUSED
+
+    @pytest.mark.config({"pause_on_pwrar": 1})
+    def test_a_set_whose_password_is_known_is_not_paused_as_encrypted(self, tmp_path, password_file):
+        members = {"password.txt": MEMBERS["dir/two.bin"], **MEMBERS}
+        volumes = build_set(os.path.join(tmp_path, "made"), members, password="secret", encrypt_headers=True)
+        download = Download(tmp_path, volumes)
+        password_file("secret")
+        download.decode_first_articles()
+
+        self.first_volume_done(download)
+
+        assert download.nzo.mapped_sets.sets
+        assert download.nzo.status != Status.PAUSED
 
     def test_a_volume_that_finishes_as_its_job_is_deleted_is_ignored(self, tmp_path, caplog):
         download = Download(tmp_path, build_set(os.path.join(tmp_path, "made"), MEMBERS))

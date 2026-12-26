@@ -171,6 +171,7 @@ def check_password(nzf: NzbFile, data: bytearray):
         if check.correct:
             logging.info('Password "%s" matches for RAR set %s', check.correct, setname)
             nzo.correct_password = check.correct
+            nzo.encrypted = -1
         elif check.needs_password:
             logging.info("Not mapping RAR set %s, none of the passwords is known to fit", setname)
             mapped.decided.add(setname)
@@ -236,19 +237,22 @@ def write_volume_file(volume: rars.MappedVolume, path: str):
     volume.close()
 
 
-def file_done(nzo: NzbObject, nzf: NzbFile) -> bool:
-    """Collect the events of a finished file's mapped set. False once the set stopped before
-    writing any member, as for a compressed set, whose volume is then written out as a plain volume."""
+def file_done(nzo: NzbObject, nzf: NzbFile) -> Optional[list[str]]:
+    """Collect the events of a finished file's mapped set, for the names of the members known so
+    far. None once the set stopped before writing any member, as for a compressed set, whose
+    volume is then written out as a plain volume."""
+    if not (mapped := nzo.mapped_sets):
+        return []
     try:
-        with nzo.mapped_sets.lock:
-            mapped_set = nzo.mapped_sets.sets[nzo.mapped_sets.setnames[nzf.nzf_id]]
+        with mapped.lock:
+            mapped_set = mapped.sets[mapped.setnames[nzf.nzf_id]]
             if mapped_set.files is not None:
-                return True
+                return []
             status = mapped_set.collect_events(nzo)
             if not status.stop or mapped_set.wrote_member:
-                return True
+                return [info.filename for info in mapped_set.extraction.infolist() if not info.is_dir()]
         write_volume_file(nzf.mapped_volume, nzf.filepath)
-        return False
+        return None
     except ValueError:
         logging.debug("Mapped set of %s was closed, its job was removed", nzf.filepath)
     except OSError:
@@ -257,7 +261,7 @@ def file_done(nzo: NzbObject, nzf: NzbFile) -> bool:
         if not nzo.pp_or_finished:
             logging.error(T("Disk error on creating file %s"), clip_path(nzf.filepath))
             sabnzbd.Downloader.pause()
-    return True
+    return []
 
 
 def progress(nzo: NzbObject) -> Optional[str]:
@@ -494,3 +498,12 @@ def close(nzo: NzbObject, remove: bool = False, discard: bool = False):
                     remove_all(directory, recursive=True)
                 except OSError:
                     logging.info("Failed to remove %s", directory, exc_info=True)
+
+
+def discard(nzo: NzbObject):
+    """Delete the job's mapped sets with all they extracted, so a retry downloads them again"""
+    if nzo.mapped_sets:
+        nzo.abort_direct_unpacker()
+        close(nzo, remove=True, discard=True)
+        nzo.mapped_sets = None
+        nzo.unpack_dir_info = None

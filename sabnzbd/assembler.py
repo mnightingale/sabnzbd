@@ -422,10 +422,11 @@ class Assembler(Thread):
                             nzf.remove_admin()
 
                             # Do rar-related processing
-                            if nzf.mapped_volume is not None and sabnzbd.mappedextraction.file_done(nzo, nzf):
-                                # Gone once its set is extracted
-                                if os.path.exists(filepath):
-                                    self.check_encrypted_and_unwanted(nzo, nzf)
+                            names = None
+                            if nzf.mapped_volume is not None:
+                                names = sabnzbd.mappedextraction.file_done(nzo, nzf)
+                            if names is not None:
+                                self.check_encrypted_and_unwanted(nzo, nzf, names)
                             elif rars.is_rarfile(filepath):
                                 # Check for encrypted files, unwanted extensions and add to direct unpack
                                 self.check_encrypted_and_unwanted(nzo, nzf)
@@ -617,9 +618,13 @@ class Assembler(Thread):
         return True
 
     @staticmethod
-    def check_encrypted_and_unwanted(nzo: NzbObject, nzf: NzbFile):
-        """Encryption and unwanted extension detection"""
-        rar_encrypted, unwanted_file = check_encrypted_and_unwanted_files(nzo, nzf.filepath)
+    def check_encrypted_and_unwanted(nzo: NzbObject, nzf: NzbFile, names: Optional[list[str]] = None):
+        """Encryption and unwanted extension detection, by the names given for a file that is not on disk"""
+        if names is None:
+            rar_encrypted, unwanted_file = check_encrypted_and_unwanted_files(nzo, nzf.filepath)
+        else:
+            rar_encrypted = nzo.encrypted == 0 and cfg.pause_on_pwrar() and is_cloaked(nzo, nzf.filepath, names)
+            unwanted_file = find_unwanted_file(names)
         if rar_encrypted:
             if cfg.pause_on_pwrar() == 1:
                 logging.warning(
@@ -652,6 +657,7 @@ class Assembler(Thread):
                 logging.debug("Unwanted extension ... aborting")
                 nzo.fail_msg = T("Aborted, unwanted extension detected")
                 sabnzbd.NzbQueue.end_job(nzo)
+                sabnzbd.mappedextraction.discard(nzo)
 
     @staticmethod
     def write(
@@ -769,6 +775,18 @@ def is_cloaked(nzo: NzbObject, path: str, names: list[str]) -> bool:
     return False
 
 
+def find_unwanted_file(names: list[str]) -> Optional[str]:
+    """The last of the names with an unwanted extension, if there is an action set for those"""
+    unwanted = None
+    if cfg.unwanted_extensions() and cfg.action_on_unwanted_extensions():
+        for somefile in names:
+            logging.debug("File contains: %s", somefile)
+            if has_unwanted_extension(somefile):
+                logging.debug("Unwanted file %s", somefile)
+                unwanted = somefile
+    return unwanted
+
+
 def check_encrypted_and_unwanted_files(nzo: NzbObject, filepath: str) -> tuple[bool, Optional[str]]:
     """Combines check for unwanted and encrypted files to save on CPU and IO"""
     encrypted = False
@@ -839,12 +857,7 @@ def check_encrypted_and_unwanted_files(nzo: NzbObject, filepath: str) -> tuple[b
                         encrypted = True
 
                 # Check for unwanted extensions
-                if cfg.unwanted_extensions() and cfg.action_on_unwanted_extensions():
-                    for somefile in namelist:
-                        logging.debug("File contains: %s", somefile)
-                        if has_unwanted_extension(somefile):
-                            logging.debug("Unwanted file %s", somefile)
-                            unwanted = somefile
+                unwanted = find_unwanted_file(namelist)
         except (rars.Error, OSError) as e:
             logging.info("Error during inspection of RAR-file %s: %s", filepath, e)
         except Exception as e:
