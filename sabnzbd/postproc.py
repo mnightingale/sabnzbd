@@ -249,6 +249,8 @@ class PostProcessor(Thread):
                     nzo.rar_cancellation.cancel()
                 if nzo.pp_active:
                     nzo.pp_active = False
+                    # Ends those still being decoded
+                    sabnzbd.mappedextraction.close(nzo)
                     try:
                         # Try to kill any external running process
                         self.external_process.kill()

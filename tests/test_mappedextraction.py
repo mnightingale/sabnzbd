@@ -31,6 +31,8 @@ import pickle
 import random
 import tempfile
 import threading
+import time
+from collections import deque
 from types import SimpleNamespace
 from typing import Iterable, Optional
 from unittest import mock
@@ -50,7 +52,7 @@ from sabnzbd.filesystem import RestrictedUnpickler
 from sabnzbd.newsunpack import par2_repair, unpacker
 from sabnzbd.nzb import Article, NzbFile, NzbObject
 from sabnzbd.nzb.file import KEPT_WRITERS, WRITERS, close_all_writers
-from tests.testhelper import SAB_BASE_DIR
+from tests.testhelper import SAB_BASE_DIR, wait_for
 
 FIXTURES = os.path.join(SAB_BASE_DIR, "data", "mapped_extraction")
 # The block size of the fixtures' par2 sets
@@ -80,20 +82,36 @@ def build_set(
     password: Optional[str] = None,
     encrypt_headers: bool = False,
     version: str = "rar50",
+    solid: bool = False,
 ) -> dict[str, bytes]:
     """The volumes of a RAR set by file name"""
     builder = rars.RarBuilder(
-        version=version, level=level, volume_size=volume_size, password=password, encrypt_headers=encrypt_headers
+        version=version,
+        level=level,
+        volume_size=volume_size,
+        password=password,
+        encrypt_headers=encrypt_headers,
+        solid=solid,
     )
     for name, data in members.items():
         builder.add_bytes(data, name)
-    first = "set.part01.rar"
+    # RAR 4 volumes are named set.rar, set.r00
+    first = "set.rar"
+    if version == "rar50":
+        first = "set.part01.rar"
     volumes = {}
     with tempfile.TemporaryDirectory() as directory:
         for path in builder.write(os.path.join(directory, first)):
             with open(path, "rb") as file:
                 volumes[os.path.basename(path)] = file.read()
     return volumes
+
+
+COMPRESSIBLE = {f"dir/text{index}.txt": random.Random(index).randbytes(40_000).hex().encode() for index in range(3)}
+
+
+def decoders() -> list[mappedextraction.Decoder]:
+    return [thread for thread in threading.enumerate() if isinstance(thread, mappedextraction.Decoder)]
 
 
 def tree(root: str) -> dict[str, bytes]:
@@ -229,6 +247,16 @@ class Download:
                 mappedextraction.file_done(self.nzo, nzf)
             self.nzo.finished_files.append(nzf)
 
+    def receive_files(self, *nzfs: NzbFile):
+        """Each of these files written in full and finished"""
+        for nzf in nzfs:
+            self.write(
+                [(article, data) for article, data in self.articles if article.nzf is nzf and not article.failed]
+            )
+            Assembler.assemble(self.nzo, nzf, file_done=True, allow_non_contiguous=False, direct_write=True)
+            nzf.close_writer()
+            mappedextraction.file_done(self.nzo, nzf)
+
     def end(self):
         """Tell its mapped sets nothing more is coming, as post-processing does"""
         self.nzo.pp_active = self.nzo.delete = True
@@ -277,6 +305,8 @@ class Download:
 def mapped_on(monkeypatch):
     monkeypatch.setattr(cfg.mapped_extraction, "get", lambda: True)
     monkeypatch.setattr(cfg.direct_write, "get", lambda: True)
+    monkeypatch.setattr(cfg.direct_unpack, "get", lambda: True)
+    monkeypatch.setattr(cfg.direct_unpack_tested, "get", lambda: True)
 
 
 @pytest.fixture
@@ -290,6 +320,9 @@ def assembler(tmp_path, monkeypatch):
     try:
         yield sabnzbd.Assembler
     finally:
+        for decoder in decoders():
+            decoder.extraction.close()
+            decoder.join()
         del sabnzbd.Downloader
         del sabnzbd.ArticleCache
         del sabnzbd.Assembler
@@ -407,7 +440,8 @@ class TestDuringDownload:
         assert sabnzbd.Assembler.queue.qsize() == 1
 
     @pytest.mark.parametrize("level", [0, 3])
-    def test_a_finished_volume_does_not_keep_its_journal_open(self, tmp_path, level):
+    def test_a_finished_volume_does_not_keep_its_journal_open(self, tmp_path, monkeypatch, level):
+        monkeypatch.setattr(cfg.direct_unpack, "get", lambda: False)
         members = {"text.txt": random.Random(5).randbytes(60_000).hex().encode()}
         download = Download(tmp_path, build_set(members, level=level))
         first, second = download.nzo.files[:2]
@@ -419,17 +453,240 @@ class TestDuringDownload:
 
         assert open_journals(download.nzo.admin_path) == [second.filename]
 
-    def test_a_compressed_set_is_written_as_plain_volumes(self, tmp_path):
-        compressible = {"text.txt": b"compressible text " * 5000, "other.txt": b"more words here " * 4000}
-        download = Download(tmp_path, build_set(compressible, level=3))
+    def test_files_named_as_volumes_that_are_not_rar_are_written_as_plain_files(self, tmp_path):
+        files = {name: random.Random(index).randbytes(5000) for index, name in enumerate(VOLUMES)}
+        download = Download(tmp_path, files)
 
         download.write(download.shuffled())
         download.finish_files()
 
-        for name, data in download.volumes.items():
-            with open(download.path(name), "rb") as file:
-                assert file.read() == data
+        assert tree(download.nzo.download_path) == files
         assert tree(download.extraction_path) == {}
+
+
+@pytest.mark.usefixtures("mapped_on", "assembler")
+class TestCompressed:
+    @pytest.fixture(autouse=True)
+    def no_decoder_left(self):
+        yield
+        assert decoders() == []
+
+    def downloading(self, tmp_path, **options) -> Download:
+        volumes = build_set(COMPRESSIBLE, level=3, volume_size=20_000, **options)
+        assert len(volumes) > 4
+        download = Download(tmp_path, volumes)
+        if options.get("password"):
+            download.nzo.password = options["password"]
+        download.nzo.pp_active = True
+        download.nzo.delete = True
+        return download
+
+    def assert_extracted(self, download: Download):
+        assert download.unpacked() == download.extracted(COMPRESSIBLE)
+        assert tree(download.extraction_path) == COMPRESSIBLE
+        assert os.listdir(download.nzo.download_path) == []
+
+    @pytest.mark.parametrize(
+        "options",
+        [{}, {"solid": True}, {"password": "secret"}, {"version": "rar29"}],
+        ids=["plain", "solid", "aes", "rar4"],
+    )
+    def test_a_set_is_extracted_while_its_volumes_arrive(self, tmp_path, caplog, options):
+        download = self.downloading(tmp_path, **options)
+        if options.get("password"):
+            download.decode_first_articles()
+        nzfs = list(download.nzo.files)
+
+        download.receive_files(*nzfs[:-1])
+        assert len(decoders()) == 1
+        assert "has to decode the rest" in caplog.text
+        wait_for(lambda: mappedextraction.progress(download.nzo) == f"{len(nzfs) - 1:02d}/{len(nzfs):02d}")
+        download.receive_files(nzfs[-1])
+        wait_for(lambda: not decoders())
+
+        assert tree(download.extraction_path) == COMPRESSIBLE
+        assert os.listdir(download.nzo.download_path) == []
+        mappedextraction.finish(download.nzo)
+        self.assert_extracted(download)
+
+    def test_volumes_that_have_only_begun_to_arrive_are_not_all_kept_open(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("sabnzbd.nzb.file.KEPT_WRITERS", deque(maxlen=2))
+        download = self.downloading(tmp_path)
+        firsts = [(article, data) for article, data in download.articles if article.data_begin == 0]
+
+        download.write(firsts)
+
+        assert open_journals(download.nzo.admin_path) == [nzf.filename for nzf in download.nzo.files[-2:]]
+
+    @pytest.mark.parametrize("direct_unpack, threads", [(False, 3), (True, 0)])
+    def test_a_set_not_extracted_while_downloading_is_once_it_has_arrived(
+        self, tmp_path, monkeypatch, direct_unpack, threads
+    ):
+        monkeypatch.setattr(cfg.direct_unpack, "get", lambda: direct_unpack)
+        monkeypatch.setattr(cfg.direct_unpack_threads, "get", lambda: threads)
+        download = self.downloading(tmp_path)
+
+        download.receive_files(*download.nzo.files)
+        assert decoders() == []
+        assert tree(download.extraction_path) == {}
+        mappedextraction.finish(download.nzo)
+
+        self.assert_extracted(download)
+
+    def test_a_set_with_a_missing_article_is_left_as_its_volumes(self, tmp_path):
+        download = self.downloading(tmp_path)
+        missing, _ = download.articles[len(download.articles) // 2]
+        missing.failed = True
+        download.articles = [(article, data) for article, data in download.articles if article is not missing]
+
+        download.receive_files(*download.nzo.files)
+        assert len(decoders()) == 1
+        mappedextraction.finish(download.nzo)
+
+        written = tree(download.nzo.download_path)
+        assert written.keys() == download.volumes.keys()
+        assert [name for name in written if written[name] != download.volumes[name]] == [missing.nzf.filename]
+        assert tree(download.extraction_path) == {}
+        assert not download.nzo.mapped_sets.sets
+
+    def test_a_set_with_a_damaged_article_is_decoded_once_and_left_as_its_volumes(self, tmp_path):
+        download = self.downloading(tmp_path)
+        middle = len(download.articles) // 2
+        damaged, data = download.articles[middle]
+        data = bytes(byte ^ 0xFF for byte in data)
+        download.articles[middle] = (damaged, data)
+        volumes = {**download.volumes}
+        volume = bytearray(volumes[damaged.nzf.filename])
+        volume[damaged.data_begin : damaged.data_begin + len(data)] = data
+        volumes[damaged.nzf.filename] = bytes(volume)
+
+        start = mappedextraction.Decoder.start
+        with mock.patch.object(mappedextraction.Decoder, "start", autospec=True, side_effect=start) as started:
+            download.receive_files(*download.nzo.files)
+            mappedextraction.finish(download.nzo)
+
+        assert started.call_count == 1
+        assert tree(download.nzo.download_path) == volumes
+        assert tree(download.extraction_path) == {}
+
+    def test_cancelling_post_processing_ends_a_decode(self, tmp_path):
+        download = self.downloading(tmp_path)
+        download.receive_files(*download.nzo.files[:2])
+        decoder = decoders()[0]
+
+        def cancel(timeout):
+            mappedextraction.close(download.nzo)
+            download.nzo.pp_active = False
+            threading.Thread.join(decoder)
+
+        with (
+            mock.patch.object(rars.MappedExtraction, "finish"),
+            mock.patch.object(decoder, "join", side_effect=cancel),
+        ):
+            mappedextraction.finish(download.nzo)
+
+        assert not mappedextraction.complete_sets(download.nzo)
+        assert decoders() == []
+
+    def test_a_job_deleted_while_its_set_waits_for_a_volume_leaves_nothing(self, tmp_path):
+        download = self.downloading(tmp_path)
+        download.receive_files(*download.nzo.files[:2])
+        assert len(decoders()) == 1
+
+        mappedextraction.close(download.nzo, remove=True, discard=True)
+
+        wait_for(lambda: not decoders())
+        assert not os.path.exists(download.extraction_path)
+
+    @pytest.mark.parametrize("crash", [False, True])
+    def test_a_restarted_job_fetches_only_what_had_not_arrived(self, tmp_path, crash):
+        download = self.downloading(tmp_path)
+        download.receive_files(*download.nzo.files[:3])
+        arrived = {nzf.filename for nzf in download.nzo.files[:3]}
+        assert len(decoders()) == 1
+
+        if crash:
+            # As the files are if nothing was closed
+            admin = download.nzo.admin_path
+            shutil.copytree(admin, f"{admin}.crashed")
+        download.restart()
+        wait_for(lambda: not decoders())
+        if crash:
+            mappedextraction.close(download.nzo)
+            shutil.rmtree(admin)
+            os.rename(f"{admin}.crashed", admin)
+            download.restart()
+
+        to_fetch = download.to_fetch()
+        assert to_fetch and not arrived & {article.nzf.filename for article, _ in to_fetch}
+        download.fetch(to_fetch)
+        download.finish_files()
+        download.end()
+
+        self.assert_extracted(download)
+
+    def test_a_set_decoded_before_its_volumes_are_listed_is_no_disk_error(self, tmp_path):
+        sabnzbd.Downloader.pause = mock.Mock()
+        download = self.downloading(tmp_path)
+        download.write(download.articles)
+        first, second = download.nzo.files[:2]
+        start = mappedextraction.Decoder.start
+
+        def decode_all(decoder):
+            start(decoder)
+            decoder.join()
+
+        with mock.patch.object(mappedextraction.Decoder, "start", autospec=True, side_effect=decode_all):
+            assert mappedextraction.file_done(download.nzo, first) == [next(iter(COMPRESSIBLE))]
+        # As if the decoder ended once the status of the set was read
+        assert mappedextraction.volume_names(download.nzo, second) == []
+
+        sabnzbd.Downloader.pause.assert_not_called()
+        mappedextraction.finish(download.nzo)
+        self.assert_extracted(download)
+
+    def test_a_set_completed_as_its_last_volume_finishes_is_not_written_out(self, tmp_path):
+        sabnzbd.Downloader.pause = mock.Mock()
+        extract_rest = rars.MappedExtraction.extract_rest
+
+        def slow_to_return(extraction):
+            files = extract_rest(extraction)
+            time.sleep(0.3)
+            return files
+
+        with mock.patch.object(rars.MappedExtraction, "extract_rest", slow_to_return):
+            download = self.downloading(tmp_path)
+            download.receive_files(*download.nzo.files[:-1])
+            last = download.nzo.files[-1]
+            download.write([(article, data) for article, data in download.articles if article.nzf is last])
+            mapped_set = download.nzo.mapped_sets.sets["set"]
+            wait_for(lambda: mapped_set.extraction.status().state is rars.MappedSetState.COMPLETE)
+            names = mappedextraction.file_done(download.nzo, last)
+
+        assert sorted(names) == sorted(os.path.basename(name) for name in COMPRESSIBLE)
+        assert tree(download.nzo.download_path) == {}
+        sabnzbd.Downloader.pause.assert_not_called()
+
+    def test_the_last_volume_is_not_written_out_as_the_decode_of_its_set_ends(self, tmp_path):
+        status = rars.MappedExtraction.status
+
+        def all_but_complete(extraction):
+            """As it is while the last journals are replaced"""
+            now = status(extraction)
+            assert now.state is rars.MappedSetState.COMPLETE and now.stop
+            return SimpleNamespace(state=rars.MappedSetState.WAITING, stop=now.stop, members=now.members)
+
+        download = self.downloading(tmp_path)
+        download.receive_files(*download.nzo.files[:-1])
+        last = download.nzo.files[-1]
+        download.write([(article, data) for article, data in download.articles if article.nzf is last])
+        wait_for(lambda: not decoders())
+        with mock.patch.object(rars.MappedExtraction, "status", all_but_complete):
+            assert mappedextraction.file_done(download.nzo, last) is not None
+
+        assert tree(download.nzo.download_path) == {}
+        mappedextraction.finish(download.nzo)
+        self.assert_extracted(download)
 
 
 @pytest.mark.usefixtures("assembler")
@@ -513,9 +770,10 @@ class TestVolumeDone:
         assert tree(download.extraction_path) == members
 
     @pytest.mark.config({"unwanted_extensions": ["exe"], "action_on_unwanted_extensions": 2})
-    def test_an_unwanted_member_aborts_the_job_and_leaves_nothing_extracted(self, tmp_path, queue):
-        members = {"setup.exe": MEMBERS["dir/two.bin"], **MEMBERS}
-        download = Download(tmp_path, build_set(members))
+    @pytest.mark.parametrize("level", [0, 3])
+    def test_an_unwanted_member_aborts_the_job_and_leaves_nothing_extracted(self, tmp_path, queue, level):
+        members = {"setup.exe": b"compressible program " * 100, **MEMBERS}
+        download = Download(tmp_path, build_set(members, level=level))
 
         self.first_volume_done(download)
 
@@ -561,8 +819,8 @@ class TestVolumeDone:
 
         assert "Fatal error in Assembler" not in caplog.text
 
-    def test_a_compressed_volume_that_can_not_be_written_is_left_to_post_processing(self, tmp_path):
-        volumes = build_set({"text.txt": b"compressible text " * 5000}, level=3)
+    def test_a_volume_that_can_not_be_written_out_is_left_to_post_processing(self, tmp_path):
+        volumes = {name: random.Random(index).randbytes(5000) for index, name in enumerate(VOLUMES)}
         download = Download(tmp_path, volumes)
         download.write(download.articles)
 
@@ -571,7 +829,7 @@ class TestVolumeDone:
 
         sabnzbd.Downloader.pause.assert_called()
         assert tree(download.nzo.download_path) == {}
-        mappedextraction.finish(download.nzo)
+        download.end()
         assert tree(download.nzo.download_path) == volumes
 
 
@@ -589,17 +847,6 @@ class TestPostProcessing:
 
         assert download.unpacked() == download.extracted(MEMBERS)
         assert tree(download.extraction_path) == MEMBERS
-
-    def test_a_compressed_set_is_unpacked_from_its_volume_files(self, tmp_path):
-        compressible = {"text.txt": b"compressible text " * 5000, "other.txt": b"more words here " * 4000}
-        download = self.downloaded(tmp_path, build_set(compressible, level=3))
-
-        error, newfiles = unpacker(download.nzo, download.extraction_path, False)
-
-        assert not error
-        assert sorted(newfiles) == download.extracted(compressible)
-        assert tree(download.extraction_path) == compressible
-        assert os.listdir(download.nzo.download_path) == []
 
     @pytest.mark.parametrize("encrypt_headers", [False, True])
     def test_a_set_mapped_without_its_password_is_unpacked_with_one_from_the_password_file(
@@ -637,7 +884,7 @@ class TestPostProcessing:
         download = Download(tmp_path, {"set.part99.rar": stray, **volumes})
         download.write(download.articles)
         download.finish_files()
-        mappedextraction.finish(download.nzo)
+        download.end()
 
         assert tree(download.extraction_path) == MEMBERS
         assert tree(download.nzo.download_path) == {"set.part99.rar": stray}
@@ -771,8 +1018,6 @@ class TestRepair:
         download.write(download.shuffled())
         download.finish_files()
         download.end()
-        # The stored member is finalised through the mapping
-        assert tree(download.extraction_path) == {"one.bin": members["one.bin"]}
 
         assert download.unpacked() == download.extracted(members)
         assert tree(download.extraction_path) == members

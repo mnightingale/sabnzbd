@@ -426,6 +426,8 @@ class NzbFile(TryList):
                 raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.filepath)
             if (volume := sabnzbd.mappedextraction.volume_for(self)) is not None:
                 writer = sabctools.FileWriter(target=volume)
+                # Closes the volume's journal with its writer
+                weakref.finalize(writer, volume.close).atexit = False
             else:
                 writer = sabctools.FileWriter(self.filepath)
             WRITERS[self.nzf_id] = writer

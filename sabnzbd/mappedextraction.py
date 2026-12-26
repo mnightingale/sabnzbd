@@ -16,9 +16,10 @@
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 """
-sabnzbd.mappedextraction - extract RAR sets of stored members while they download
+sabnzbd.mappedextraction - extract RAR sets while they download
 """
 
+import io
 import logging
 import os
 import threading
@@ -29,12 +30,70 @@ import rars
 
 import sabnzbd
 import sabnzbd.cfg as cfg
-from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes
+from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes, test_disk_performance
 from sabnzbd.constants import MAPPED_FILE, MAPPED_VOLUME_COPY_SIZE
 from sabnzbd.filesystem import clip_path, load_data, remove_all, remove_file
 from sabnzbd.misc import format_time_string, get_all_passwords
 from sabnzbd.nzb import NzbFile, NzbObject
 from sabnzbd.postproc import get_complete_directory, prepare_extraction_path
+
+
+class VolumeReader(io.RawIOBase):
+    """Reads a mapped volume as a file"""
+
+    def __init__(self, volume: rars.MappedVolume):
+        self.volume = volume
+        self.position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_CUR:
+            offset += self.position
+        elif whence == os.SEEK_END:
+            offset += self.volume.size
+        self.position = offset
+        return offset
+
+    def readinto(self, buffer) -> int:
+        data = self.volume.read(self.position, max(0, min(len(buffer), self.volume.size - self.position)))
+        buffer[: len(data)] = data
+        self.position += len(data)
+        return len(data)
+
+
+class Decoder(threading.Thread):
+    """Extracts a mapped set from its first member that is not stored on, as its volumes arrive"""
+
+    def __init__(self, nzo: NzbObject, setname: str, extraction: rars.MappedExtraction):
+        super().__init__(daemon=True)
+        self.nzo = nzo
+        self.setname = setname
+        self.extraction = extraction
+        # What it extracted, once all of it is in place
+        self.files: Optional[list[str]] = None
+        self.error: Optional[Exception] = None
+
+    def run(self):
+        logging.info("Decoding mapped set %s", self.setname)
+        try:
+            self.files = [os.fspath(path) for path in self.extraction.extract_rest()]
+        except (rars.Error, OSError, ValueError) as error:
+            logging.info("Decoding mapped set %s stopped: %s", self.setname, error)
+            self.error = error
+
+    def volumes_read(self) -> int:
+        try:
+            rest = self.extraction.status().rest
+        except ValueError:
+            return 0
+        if not rest:
+            return 0
+        return len(rest.read)
 
 
 class MappedSet:
@@ -50,13 +109,16 @@ class MappedSet:
         self.verified = 0
         self.known = 0
         self.wrote_member = False
+        self.decoder: Optional[Decoder] = None
         # The member paths once every member verified, after which its volumes are sized
         # placeholders in the admin folder on a restart
         self.files: Optional[list[str]] = None
 
     def collect_events(self, nzo: NzbObject) -> rars.MappedStatus:
         """Log what the writes did since the last call and return the status of the mapped set"""
-        for event in self.extraction.events():
+        events = self.extraction.events()
+        status = self.extraction.status()
+        for event in events:
             if event.kind is rars.MappedEventKind.MEMBER_VERIFIED:
                 logging.debug("Mapped extraction of %s verified %s", self.setname, event.member.filename)
             elif event.kind is rars.MappedEventKind.MEMBER_FAILED:
@@ -68,12 +130,13 @@ class MappedSet:
                     event.message or "",
                 )
                 nzo.set_unpack_info("Unpack", T("Direct Unpack") + " - " + event.member.filename, self.setname)
+            elif event.kind is rars.MappedEventKind.STOPPED and status.state is rars.MappedSetState.STOPPED:
+                logging.info("Mapped extraction of %s has to decode the rest: %s", self.setname, event.stop.kind)
             elif event.kind is rars.MappedEventKind.STOPPED:
                 logging.info("Mapped extraction of %s stopped: %s", self.setname, event.stop.kind)
             else:
                 logging.info("Mapped extraction of %s %s", self.setname, event.kind)
 
-        status = self.extraction.status()
         self.known = len(status.members)
         self.verified = sum(member.state is rars.MappedMemberState.VERIFIED for member in status.members)
         self.wrote_member = any(
@@ -81,7 +144,15 @@ class MappedSet:
         )
         if self.files is None and status.state is rars.MappedSetState.COMPLETE:
             self.files = [os.fspath(member.path) for member in status.members if member.path]
+            if self.decoder:
+                # It is about to end
+                self.decoder.join()
+                self.files += self.decoder.files or []
         return status
+
+    def start_decoder(self, nzo: NzbObject):
+        self.decoder = Decoder(nzo, self.setname, self.extraction)
+        self.decoder.start()
 
 
 class MappedSets:
@@ -179,7 +250,7 @@ def check_password(nzf: NzbFile, data: bytearray):
 
 
 def open_extraction(nzo: NzbObject, directory: str) -> rars.MappedExtraction:
-    # Bytes that wait to be placed go to disk
+    # Bytes that wait to be placed or decoded go to disk
     return rars.MappedExtraction(
         directory,
         nzo.admin_path,
@@ -243,20 +314,38 @@ def write_volume_file(volume: rars.MappedVolume, path: str):
     volume.close()
 
 
+def can_decode(nzo: NzbObject) -> bool:
+    """Whether another mapped set can be decoded while downloading, by the same settings as Direct Unpack"""
+    if not cfg.direct_unpack_tested():
+        test_disk_performance()
+    # One that waits for an article that will not come takes no place
+    decoding = [
+        thread for thread in threading.enumerate() if isinstance(thread, Decoder) and not thread.nzo.bad_articles
+    ]
+    return cfg.direct_unpack() and not nzo.bad_articles and len(decoding) < cfg.direct_unpack_threads()
+
+
 def file_done(nzo: NzbObject, nzf: NzbFile) -> Optional[list[str]]:
     """Collect the events of a finished file's mapped set, for the names of the members known so
-    far. None once the set stopped before writing any member, as for a compressed set, whose
-    volume is then written out as a plain volume."""
+    far, and have it decoded once it stopped at a member that is not stored. None once it
+    stopped for good before writing any member, whose volume is then written out as a plain volume."""
     if not (mapped := nzo.mapped_sets):
         return []
     try:
         with nzo.lock, mapped.lock:
             mapped_set = mapped.sets[mapped.setnames[nzf.nzf_id]]
+            if mapped_set.files is None:
+                status = mapped_set.collect_events(nzo)
             if mapped_set.files is not None:
-                return []
-            status = mapped_set.collect_events(nzo)
-            if not status.stop or mapped_set.wrote_member:
-                return [info.filename for info in mapped_set.extraction.infolist() if not info.is_dir()]
+                return [os.path.basename(path) for path in mapped_set.files]
+            names = [info.filename for info in mapped_set.extraction.infolist() if not info.is_dir()]
+            if status.state is rars.MappedSetState.STOPPED:
+                names += volume_names(nzo, nzf)
+                if not mapped_set.decoder and can_decode(nzo):
+                    mapped_set.start_decoder(nzo)
+                return names
+            if not status.stop or mapped_set.wrote_member or mapped_set.decoder:
+                return names
         write_volume_file(nzf.mapped_volume, nzf.filepath)
         return None
     except ValueError:
@@ -270,13 +359,34 @@ def file_done(nzo: NzbObject, nzf: NzbFile) -> Optional[list[str]]:
     return []
 
 
+def volume_names(nzo: NzbObject, nzf: NzbFile) -> list[str]:
+    """The names of the members in a mapped volume, by its own headers, none once its mapped set is decoded"""
+    try:
+        with rars.RarFile(
+            VolumeReader(nzf.mapped_volume), password=nzo.correct_password, first_volume_only=True
+        ) as archive:
+            return [info.filename for info in archive.infolist() if not info.is_dir()]
+    except (rars.Error, OSError) as error:
+        logging.info("Could not list the members of %s: %s", nzf.filename, error)
+        return []
+    finally:
+        nzf.mapped_volume.close()
+
+
 def progress(nzo: NzbObject) -> Optional[str]:
-    """Members verified out of members known, over every mapped set of the job"""
+    """Members verified out of members known, over every mapped set of the job, or volumes decoded
+    out of volumes for one being decoded"""
     if not (mapped := nzo.mapped_sets):
         return None
+    known = verified = 0
     with mapped.lock:
-        known = sum(mapped_set.known for mapped_set in mapped.sets.values())
-        verified = sum(mapped_set.verified for mapped_set in mapped.sets.values())
+        for mapped_set in mapped.sets.values():
+            if mapped_set.decoder and mapped_set.decoder.is_alive():
+                known += sum(setname == mapped_set.setname for setname in mapped.setnames.values())
+                verified += mapped_set.decoder.volumes_read()
+            else:
+                known += mapped_set.known
+                verified += mapped_set.verified
     if known:
         return "%02d/%02d" % (verified, known)
     return None
@@ -296,11 +406,37 @@ def hand_over(nzo: NzbObject, setname: str, mapped_set: MappedSet, files: list[s
     logging.info("Mapped extraction completed %s", setname)
 
 
+def decode_stopped(nzo: NzbObject, again: bool = False) -> bool:
+    """Decode each mapped set that has all its bytes and stopped at a member that is not stored, one
+    that failed only if again, and wait for all being decoded. False once post-processing is cancelled."""
+    if not nzo.pp_active:
+        return False
+    with nzo.mapped_sets.lock:
+        for mapped_set in nzo.mapped_sets.sets.values():
+            if mapped_set.files is None and mapped_set.extraction.status().state is rars.MappedSetState.STOPPED:
+                if not mapped_set.decoder or (again and mapped_set.decoder.error):
+                    mapped_set.start_decoder(nzo)
+        decoders = [mapped_set.decoder for mapped_set in nzo.mapped_sets.sets.values() if mapped_set.decoder]
+
+    for decoder in decoders:
+        while decoder.is_alive():
+            nzo.set_action_line(T("Unpacking"), progress(nzo))
+            decoder.join(timeout=1)
+    return nzo.pp_active
+
+
 def finish(nzo: NzbObject):
-    """Tell each mapped set nothing more is coming. A set whose members all verified is
-    handed to unpacking as finished, one that stopped before writing any member or needs another
-    password is left as plain volume files to unpack."""
+    """Tell each mapped set nothing more is coming, and wait for those being decoded. A set whose
+    members are all in place is handed to unpacking as finished, one that wrote no member or needs
+    another password is left as plain volume files to unpack."""
     if not (mapped := nzo.mapped_sets):
+        return
+
+    with mapped.lock:
+        for mapped_set in mapped.sets.values():
+            if mapped_set.files is None:
+                mapped_set.extraction.finish()
+    if not decode_stopped(nzo):
         return
 
     with nzo.lock, mapped.lock:
@@ -308,7 +444,6 @@ def finish(nzo: NzbObject):
             if mapped_set.files is not None:
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
                 continue
-            mapped_set.extraction.finish()
             status = mapped_set.collect_events(nzo)
             if status.state is rars.MappedSetState.COMPLETE:
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
@@ -327,10 +462,13 @@ def finish(nzo: NzbObject):
 
 
 def complete_sets(nzo: NzbObject) -> bool:
-    """Hand each mapped set left after repair to unpacking, extracting the rest of one that
+    """Hand each mapped set left after repair to unpacking, decoding the rest of one that
     stopped at a compressed member first. False when a set could not be completed."""
     if not (mapped := nzo.mapped_sets):
         return True
+
+    if not decode_stopped(nzo, again=True):
+        return False
 
     with nzo.lock, mapped.lock:
         for setname, mapped_set in mapped.sets.items():
@@ -343,15 +481,7 @@ def complete_sets(nzo: NzbObject) -> bool:
 
             error = T("Missing files")
             if status.state is rars.MappedSetState.STOPPED:
-                logging.info("Mapped extraction of %s extracts the rest from %s", setname, status.stop.name)
-                try:
-                    rest = [os.fspath(path) for path in mapped_set.extraction.extract_rest()]
-                except (rars.Error, OSError, ValueError) as rest_error:
-                    error = str(rest_error)
-                else:
-                    files = [os.fspath(member.path) for member in status.members if member.path]
-                    hand_over(nzo, setname, mapped_set, files + rest)
-                    continue
+                error = str(mapped_set.decoder.error)
             elif status.stop:
                 error = status.stop.kind.value
 
