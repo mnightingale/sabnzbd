@@ -573,7 +573,9 @@ def _api_history_delete(value: str, kwargs: QueryParams) -> Response:
                     sabnzbd.PostProcessor.delete(job, del_files=del_files)
                 else:
                     if del_files:
-                        remove_all(history_db.get_incomplete_path(job), recursive=True)
+                        path = history_db.get_incomplete_path(job)
+                        sabnzbd.mappedextraction.remove_failed(path)
+                        remove_all(path, recursive=True)
                     if archive:
                         history_db.archive(job)
                     else:
@@ -1956,6 +1958,7 @@ def del_job_files(job_paths: list[str]):
     """Remove files of each path in the list"""
     for path in job_paths:
         if path and clip_path(path).lower().startswith(cfg.download_dir.get_clipped_path().lower()):
+            sabnzbd.mappedextraction.remove_failed(path)
             remove_all(path, recursive=True)
 
 
