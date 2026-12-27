@@ -31,10 +31,10 @@ import rars
 import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes, test_disk_performance
-from sabnzbd.constants import JOB_ADMIN, MAPPED_FILE, MAPPED_VOLUME_COPY_SIZE
+from sabnzbd.constants import JOB_ADMIN, MAPPED_FILE, MAPPED_PLACEHOLDER_DIR, MAPPED_VOLUME_COPY_SIZE
 from sabnzbd.filesystem import clip_path, get_unique_dir, load_data, remove_all, remove_file, renamer
 from sabnzbd.misc import format_time_string, get_all_passwords
-from sabnzbd.nzb import NzbFile, NzbObject
+from sabnzbd.nzb import Article, NzbFile, NzbObject
 from sabnzbd.postproc import get_complete_directory, prepare_extraction_path
 
 
@@ -110,9 +110,10 @@ class MappedSet:
         self.known = 0
         self.wrote_member = False
         self.decoder: Optional[Decoder] = None
-        # The member paths once every member verified, after which its volumes are sized
-        # placeholders in the admin folder on a restart
+        # The member paths once every member verified
         self.files: Optional[list[str]] = None
+        # Extracted in full before a restart or a retry, its volumes only have their sizes
+        self.placeholder = False
 
     def collect_events(self, nzo: NzbObject) -> rars.MappedStatus:
         """Log what the writes did since the last call and return the status of the mapped set"""
@@ -258,7 +259,64 @@ def open_extraction(nzo: NzbObject, directory: str) -> rars.MappedExtraction:
         hold_budget=0,
         restore_times=not cfg.ignore_unrar_dates(),
         restore_modes=False,
+        keep_journals=True,
     )
+
+
+def received_articles(nzf: NzbFile) -> set[Article]:
+    """The articles whose bytes the file's mapped volume still has"""
+    received = []
+    if nzf.mapped_volume is not None:
+        for start, length in sorted(nzf.mapped_volume.received()):
+            if received and start <= received[-1][1]:
+                received[-1][1] = max(received[-1][1], start + length)
+            else:
+                received.append([start, start + length])
+    return {
+        article
+        for article in nzf.decodetable
+        if article.data_begin is not None
+        and article.data_size
+        and any(
+            start <= article.data_begin and article.data_begin + article.data_size <= end for start, end in received
+        )
+    }
+
+
+def fetch_again(article: Article):
+    """Mark an article whose data is gone as lost, for a restored job to download it again"""
+    logging.info("Data of %s was not kept, downloading it again", article)
+    article.on_disk = False
+    article.crc32 = None
+    # Not set for one that was streamed
+    article.decoded = True
+    article.nzf.assembled = False
+
+
+def open_placeholders(nzo: NzbObject):
+    """Open the mapped sets extracted in full before a restart or a retry over their journals, for par2
+    to read their volumes. This checks what they extracted."""
+    if not (mapped := nzo.mapped_sets):
+        return
+    with mapped.lock:
+        for setname, mapped_set in mapped.sets.items():
+            if not mapped_set.placeholder:
+                continue
+            logging.info("Reading mapped set %s of %s again", setname, nzo.final_name)
+            mapped_set.extraction = open_extraction(nzo, prepare_extraction_path(nzo)[0])
+            for nzf in mapped_set.nzfs:
+                nzf.mapped_volume = mapped_set.extraction.volume(
+                    nzf.filepath, name_hint=mapped_set.hints[nzf.nzf_id], size=nzf.mapped_volume.size or None
+                )
+                nzf.mapped_volume.close()
+            # Once all volumes are known
+            for nzf in mapped_set.nzfs:
+                received = received_articles(nzf)
+                for article in nzf.decodetable:
+                    if article not in received:
+                        # Left for par2 to read
+                        article.crc32 = None
+            mapped_set.placeholder = False
 
 
 def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
@@ -551,9 +609,13 @@ def reopen(nzo: NzbObject):
             mapped.sets[setname] = mapped_set
 
             logging.info("Mapping RAR set %s of %s again", setname, nzo.final_name)
+            # Not received, though no member needed them
+            lost = {article for nzf, _, _ in volumes for article in nzf.articles if crcs.get(article, True) is None}
+            mapped_set.placeholder = mapped_set.files is not None and not lost
             try:
-                if mapped_set.files is not None:
-                    mapped_set.extraction = rars.MappedExtraction(nzo.admin_path, nzo.admin_path)
+                if mapped_set.placeholder:
+                    placeholder_path = os.path.join(nzo.admin_path, MAPPED_PLACEHOLDER_DIR)
+                    mapped_set.extraction = rars.MappedExtraction(placeholder_path, placeholder_path)
                 else:
                     mapped_set.extraction = open_extraction(nzo, prepare_extraction_path(nzo)[0])
                 for nzf, hint, size in volumes:
@@ -572,27 +634,18 @@ def reopen(nzo: NzbObject):
             for nzf, _, _ in volumes:
                 if mapped_set.files is not None:
                     # Extracted in full, only a retry has anything left to download
-                    for article in list(nzf.articles):
-                        article.crc32 = crcs.get(article)
-                        kept_articles.append(article)
+                    for article in nzf.articles:
+                        if article not in lost:
+                            article.crc32 = crcs.get(article)
+                            kept_articles.append(article)
                     continue
-                received = []
-                if nzf.mapped_volume is not None:
-                    for start, length in sorted(nzf.mapped_volume.received()):
-                        if received and start <= received[-1][1]:
-                            received[-1][1] = max(received[-1][1], start + length)
-                        else:
-                            received.append([start, start + length])
+                received = received_articles(nzf)
                 for article in nzf.decodetable:
                     if article.data_begin is None or not article.data_size or article.failed:
                         continue
-                    end = article.data_begin + article.data_size
-                    kept = any(start <= article.data_begin and end <= stop for start, stop in received)
+                    kept = article in received
                     if article.on_disk and not kept:
-                        logging.info("Data of %s was not kept by its mapped set, downloading it again", article)
-                        article.on_disk = False
-                        article.crc32 = None
-                        nzf.assembled = False
+                        fetch_again(article)
                     elif kept and article in nzf.articles and crcs.get(article) is not None:
                         article.crc32 = crcs[article]
                         kept_articles.append(article)

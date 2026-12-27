@@ -513,6 +513,7 @@ class TestPar2RepairResume:
         nzo.extrapars = {"par2test": []}
         nzo.par2packs = {"par2test": None}
         nzo.par2_sessions = {}
+        nzo.mapped_sets = None
         nzo.files = []
         nzo.finished_files = []
         nzo.get_extra_blocks.return_value = 5

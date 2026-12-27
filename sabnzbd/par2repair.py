@@ -85,6 +85,7 @@ class RepairSession:
             candidates = globber_full(basepath, self.setname + "*")
         claimed = _other_sets_files(self.nzo, self.setname)
         # Mapped volumes are read through storage
+        sabnzbd.mappedextraction.open_placeholders(self.nzo)
         mapped = {
             os.path.normpath(nzf.filename): nzf.mapped_volume
             for nzf in self.nzo.finished_files

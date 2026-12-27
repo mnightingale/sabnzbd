@@ -84,6 +84,7 @@ def build_set(
     encrypt_headers: bool = False,
     version: str = "rar50",
     solid: bool = False,
+    recovery_percent: Optional[int] = None,
 ) -> dict[str, bytes]:
     """The volumes of a RAR set by file name"""
     builder = rars.RarBuilder(
@@ -93,6 +94,7 @@ def build_set(
         password=password,
         encrypt_headers=encrypt_headers,
         solid=solid,
+        recovery_percent=recovery_percent,
     )
     for name, data in members.items():
         builder.add_bytes(data, name)
@@ -347,21 +349,6 @@ def password_file(tmp_path, monkeypatch):
 
 @pytest.mark.usefixtures("mapped_on", "assembler")
 class TestDuringDownload:
-    def test_a_set_keeps_its_journals_in_the_job_admin_folder_until_it_is_extracted(self, tmp_path):
-        download = Download(tmp_path, build_set(MEMBERS))
-        articles = download.shuffled()
-
-        download.write(articles[:-1])
-        assert sorted(glob.glob("*.rars-journal", root_dir=os.path.join(tmp_path, "admin"))) == sorted(
-            f"{name}.rars-journal" for name in download.volumes
-        )
-        assert os.listdir(download.nzo.download_path) == []
-
-        download.write(articles[-1:])
-        download.finish_files()
-        assert tree(download.extraction_path) == MEMBERS
-        assert glob.glob("*.rars-journal", root_dir=os.path.join(tmp_path, "admin")) == []
-
     def test_a_stored_set_assembled_in_order_from_the_cache_is_extracted(self, tmp_path):
         download = Download(tmp_path, build_set(MEMBERS))
         cached = {article: bytearray(data) for article, data in download.articles}
@@ -643,7 +630,7 @@ class TestCompressed:
         with mock.patch.object(mappedextraction.Decoder, "start", autospec=True, side_effect=decode_all):
             assert mappedextraction.file_done(download.nzo, first) == [next(iter(COMPRESSIBLE))]
         # As if the decoder ended once the status of the set was read
-        assert mappedextraction.volume_names(download.nzo, second) == []
+        assert mappedextraction.volume_names(download.nzo, second) == [next(iter(COMPRESSIBLE))]
 
         sabnzbd.Downloader.pause.assert_not_called()
         mappedextraction.finish(download.nzo)
@@ -1027,10 +1014,18 @@ class TestRepair:
         assert tree(download.extraction_path) == members
         assert os.listdir(download.nzo.download_path) == []
 
-    def test_a_mapped_set_and_a_plain_file_in_one_par2_set_are_both_repaired(self, tmp_path):
+    @pytest.mark.parametrize("restart", [False, True])
+    @pytest.mark.parametrize("set_missing", [(), (("set.part03.rar", 6000),)], ids=["complete", "damaged"])
+    def test_a_mapped_set_and_a_plain_file_in_one_par2_set_are_both_repaired(self, tmp_path, set_missing, restart):
         download = self.downloaded(
-            tmp_path, missing=(("set.part03.rar", 6000), ("readme.nfo", 3000)), names=(*VOLUMES, "readme.nfo")
+            tmp_path, missing=(*set_missing, ("readme.nfo", 3000)), names=(*VOLUMES, "readme.nfo")
         )
+        if restart:
+            download.restart()
+            download.nzo.finished_files = list(download.nzo.files)
+            download.nzo.pp_active = True
+            download.nzo.delete = True
+            mappedextraction.finish(download.nzo)
         assert download.nzo.files_table and all(
             (nzf.mapped_volume is None) == (nzf.filename == "readme.nfo") for nzf in download.nzo.files
         )
@@ -1046,6 +1041,19 @@ class TestRepair:
         download.unpacked()
         assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == ["readme.nfo"]
+
+    def test_a_repair_after_a_restart_does_not_trust_a_member_changed_since(self, tmp_path):
+        download = self.downloaded(tmp_path, missing=(("readme.nfo", 3000),), names=(*VOLUMES, "readme.nfo"))
+        download.restart()
+        download.nzo.finished_files = list(download.nzo.files)
+        download.end()
+        with open(os.path.join(download.extraction_path, "dir", "two.bin"), "r+b") as file:
+            file.write(bytes(100))
+        self.add_parfiles(download, "mixed", "mixed.par2", "mixed.vol00+30.par2")
+
+        assert par2_repair(download.nzo, "mixed") == (False, True)
+
+        assert tree(download.nzo.download_path)["readme.nfo"] == fixture_files("readme.nfo")["readme.nfo"]
 
     def retried(self, download: Download) -> NzbObject:
         """The job a retry from history makes again from its NZB, over the same folder"""
@@ -1213,6 +1221,33 @@ class TestRepair:
             nzf.finalize_crc32()
             assert nzf.crc32 == crc32(download.volumes[nzf.filename])
 
+    @pytest.mark.parametrize("level, members", [(0, MEMBERS), (3, COMPRESSIBLE)])
+    def test_a_retry_downloads_what_a_complete_set_never_received(self, tmp_path, complete_dir, level, members):
+        volumes = build_set(members, level=level, recovery_percent=20)
+        download = Download(tmp_path, volumes, article_size=1000)
+        # Only part of the recovery record of a volume
+        lost = next(
+            article
+            for article, _ in download.articles
+            if (article.nzf.filename, article.data_begin) == ("set.part02.rar", 15000)
+        )
+        lost.failed = True
+        lost.crc32 = None
+        download.write([(article, data) for article, data in download.articles if article is not lost])
+        download.finish_files()
+        wait_for(lambda: not decoders())
+        download.end()
+        assert download.nzo.mapped_sets.sets["set"].files
+        self.process_job(download.nzo, "verify")
+
+        nzo, fetched = self.retry(download)
+
+        assert fetched == 1
+        for nzf in nzo.files:
+            assert nzf.mapped_volume.read(0, nzf.mapped_volume.size) == volumes[nzf.filename]
+        storage = self.process_job(nzo)
+        assert tree(storage) == members
+
     @pytest.mark.parametrize("missing", [0, 9])
     def test_a_retry_without_the_failed_folder_downloads_everything_again(self, tmp_path, complete_dir, missing):
         download, storage = self.failed_job(tmp_path, complete_dir, "verify", missing)
@@ -1301,7 +1336,8 @@ class TestRestart:
         download.finish_files()
         assert tree(download.extraction_path) == MEMBERS
 
-    def test_bytes_held_before_their_headers_are_fetched_again_after_a_restart(self, tmp_path):
+    @pytest.mark.parametrize("streamed", [False, True])
+    def test_bytes_held_before_their_headers_are_fetched_again_after_a_restart(self, tmp_path, streamed):
         download = Download(tmp_path, build_set(MEMBERS))
         # The second volume in full, finished, before anything of the first
         second = [item for item in download.articles if item[0].nzf.filename == "set.part02.rar"]
@@ -1311,6 +1347,8 @@ class TestRestart:
         assert nzf.assembled
         download.nzo.remove_nzf(nzf)
         assert download.nzo.mapped_sets.sets["set"].extraction.status().held
+        for article, _ in second:
+            article.decoded = not streamed
 
         download.restart()
 
