@@ -53,12 +53,15 @@ from sabnzbd.filesystem import RestrictedUnpickler
 from sabnzbd.newsunpack import par2_repair, unpacker
 from sabnzbd.nzb import Article, NzbFile, NzbObject
 from sabnzbd.nzb.file import KEPT_WRITERS, WRITERS, close_all_writers
+from sabnzbd.par2file import parse_par2_file
 from tests.testhelper import SAB_BASE_DIR, FakeHistoryDB, wait_for
 
 FIXTURES = os.path.join(SAB_BASE_DIR, "data", "mapped_extraction")
 # The block size of the fixtures' par2 sets
 PAR2_BLOCK_SIZE = 1024
 VOLUMES = tuple(f"set.part0{number}.rar" for number in range(1, 6))
+PACKED_VOLUMES = tuple(f"packed.part0{number}.rar" for number in range(1, 6))
+PACKED = {f"text{index}.txt": random.Random(index).randbytes(20000).hex().encode() for index in range(3)}
 
 
 def fixture_files(*names: str) -> dict[str, bytes]:
@@ -111,6 +114,23 @@ def build_set(
 
 
 COMPRESSIBLE = {f"dir/text{index}.txt": random.Random(index).randbytes(40_000).hex().encode() for index in range(3)}
+
+
+def split_crcs(data: bytes, offset: int, block_size: int) -> array.array:
+    """The CRC of each piece between multiples of the par2 block size, as the decoder gives"""
+    crcs = array.array("I")
+    position = offset
+    while position < offset + len(data):
+        end = min((position // block_size + 1) * block_size, offset + len(data))
+        crcs.append(crc32(data[position - offset : end - offset]))
+        position = end
+    return crcs
+
+
+def fail(article: Article):
+    """Mark an article as one no server has intact"""
+    article.failed = True
+    article.crc32 = article.block_size = article.block_crcs = None
 
 
 def decoders() -> list[mappedextraction.Decoder]:
@@ -197,14 +217,8 @@ class Download:
                     article.crc32 = crc32(piece)
                     article.tries = 1
                     if block_size:
-                        # The CRC of each piece between multiples of the par2 block size, as the decoder gives
                         article.block_size = block_size
-                        article.block_crcs = array.array("I")
-                        position = offset
-                        while position < offset + len(piece):
-                            end = min((position // block_size + 1) * block_size, offset + len(piece))
-                            article.block_crcs.append(crc32(piece[position - offset : end - offset]))
-                            position = end
+                        article.block_crcs = split_crcs(piece, offset, block_size)
                     nzf.decodetable.append(article)
                     self.articles.append((article, piece))
 
@@ -523,22 +537,6 @@ class TestCompressed:
         mappedextraction.finish(download.nzo)
 
         self.assert_extracted(download)
-
-    def test_a_set_with_a_missing_article_is_left_as_its_volumes(self, tmp_path):
-        download = self.downloading(tmp_path)
-        missing, _ = download.articles[len(download.articles) // 2]
-        missing.failed = True
-        download.articles = [(article, data) for article, data in download.articles if article is not missing]
-
-        download.receive_files(*download.nzo.files)
-        assert len(decoders()) == 1
-        mappedextraction.finish(download.nzo)
-
-        written = tree(download.nzo.download_path)
-        assert written.keys() == download.volumes.keys()
-        assert [name for name in written if written[name] != download.volumes[name]] == [missing.nzf.filename]
-        assert tree(download.extraction_path) == {}
-        assert not download.nzo.mapped_sets.sets
 
     def test_a_set_with_a_damaged_article_is_decoded_once_and_left_as_its_volumes(self, tmp_path):
         download = self.downloading(tmp_path)
@@ -896,8 +894,7 @@ class TestRepair:
         for article, data in download.shuffled():
             key = (article.nzf.filename, article.data_begin)
             if key in missing or key in damaged:
-                article.failed = True
-                article.crc32 = article.block_size = article.block_crcs = None
+                fail(article)
             if key in damaged:
                 data = bytes(byte ^ 0xFF for byte in data[:100]) + data[100:]
             if key not in missing:
@@ -1100,7 +1097,7 @@ class TestRepair:
         assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == []
 
-    def process_job(self, nzo: NzbObject, failed: Optional[str] = None) -> str:
+    def process_job(self, nzo: NzbObject, failed: Optional[str] = None, repair: bool = False) -> str:
         """Post-process a job, that failed to verify or to unpack if given, returns the folder history gets"""
         nzo.final_name = "job"
         nzo.fail_msg = ""
@@ -1111,10 +1108,13 @@ class TestRepair:
             error, newfiles = unpacker(*args)
             return error or failed == "unpack", newfiles
 
+        parring = postproc.parring
+        if not repair:
+            parring = mock.Mock(return_value=(failed == "verify", False))
         with (
             mock.patch.multiple(
                 postproc,
-                parring=lambda nzo: (failed == "verify", False),
+                parring=parring,
                 unpacker=unpack,
                 try_alt_nzb=mock.DEFAULT,
                 notifier=mock.DEFAULT,
@@ -1136,6 +1136,151 @@ class TestRepair:
         monkeypatch.setattr(postproc, "points_into_program_dir", lambda *args, **kwargs: False)
         monkeypatch.setattr(cfg.deobfuscate_final_filenames, "get", lambda: False)
         return path
+
+    def packed_job(self, tmp_path, complete_dir, kind: str) -> Download:
+        """A compressed set downloaded with one article missing, damaged, or wrong as only the par2 knows"""
+        download = Download(tmp_path, fixture_files(*PACKED_VOLUMES), block_size=PAR2_BLOCK_SIZE)
+        for article, data in download.articles:
+            if (article.nzf.filename, article.data_begin) == ("packed.part02.rar", 6000):
+                data = bytes(byte ^ 0xFF for byte in data)
+                if kind == "unseen":
+                    article.crc32 = crc32(data)
+                    article.block_crcs = split_crcs(data, 6000, PAR2_BLOCK_SIZE)
+                else:
+                    fail(article)
+                if kind == "missing":
+                    continue
+            download.write([(article, data)])
+        download.finish_files()
+        self.add_parfiles(download, "packed", "packed.par2", "packed.vol00+30.par2")
+        download.nzo.par2packs["packed"] = parse_par2_file(download.path("packed.par2"), {})[1]
+        download.nzo.repair = download.nzo.delete = download.nzo.pp_active = True
+        return download
+
+    @pytest.mark.parametrize("kind, decodes", [("missing", 1), ("damaged", 2), ("unseen", 2)])
+    def test_a_compressed_set_is_repaired_and_decoded_from_its_mapped_volumes(
+        self, tmp_path, complete_dir, kind, decodes
+    ):
+        start = mappedextraction.Decoder.start
+        with (
+            mock.patch.object(mappedextraction.Decoder, "start", autospec=True, side_effect=start) as started,
+            mock.patch.object(mappedextraction, "write_volume_file") as write_volume_file,
+        ):
+            download = self.packed_job(tmp_path, complete_dir, kind)
+            storage = self.process_job(download.nzo, repair=True)
+
+        assert download.nzo.status == Status.COMPLETED
+        assert tree(storage) == PACKED
+        assert started.call_count == decodes
+        write_volume_file.assert_not_called()
+
+    def test_a_decode_waits_while_its_job_fetches_more_recovery_blocks(self, tmp_path, complete_dir):
+        download = self.packed_job(tmp_path, complete_dir, "missing")
+        (decoder,) = decoders()
+        with (
+            mock.patch.multiple(postproc, parring=lambda nzo: (False, True), notifier=mock.DEFAULT),
+            mock.patch.object(sabnzbd, "NzbQueue", create=True),
+        ):
+            assert not postproc.process_job(download.nzo)
+        assert decoders() == [decoder]
+
+        storage = self.process_job(download.nzo, repair=True)
+
+        assert decoder.files
+        assert download.nzo.status == Status.COMPLETED
+        assert tree(storage) == PACKED
+
+    def test_a_compressed_set_that_can_not_be_repaired_is_left_as_its_volumes(self, tmp_path, complete_dir):
+        download = self.packed_job(tmp_path, complete_dir, "missing")
+        os.remove(download.path("packed.vol00+30.par2"))
+        self.process_job(download.nzo, repair=True)
+
+        assert download.nzo.status == Status.FAILED
+        assert "not enough repair blocks" in download.nzo.fail_msg
+        assert set(PACKED_VOLUMES) <= tree(download.nzo.download_path).keys()
+        assert decoders() == []
+
+    def test_a_compressed_set_with_a_volume_the_par2_names_otherwise_is_repaired_as_files(
+        self, tmp_path, complete_dir, monkeypatch
+    ):
+        download = self.packed_job(tmp_path, complete_dir, "missing")
+        par2pack = download.nzo.par2packs["packed"]
+        par2pack["other.rar"] = par2pack.pop("packed.part03.rar")
+        monkeypatch.setattr(mappedextraction, "write_volume_file", mock.Mock(wraps=mappedextraction.write_volume_file))
+        storage = self.process_job(download.nzo, repair=True)
+
+        assert mappedextraction.write_volume_file.call_count == len(PACKED_VOLUMES)
+        assert download.nzo.status == Status.COMPLETED
+        assert tree(storage) == PACKED
+
+    def test_a_job_cancelled_during_its_repair_ends_its_decode(self, tmp_path, complete_dir, caplog):
+        download = self.packed_job(tmp_path, complete_dir, "missing")
+
+        def cancelled(nzo):
+            mappedextraction.close(nzo)
+            nzo.pp_active = False
+            return True, False
+
+        with mock.patch.object(postproc, "parring", cancelled):
+            self.process_job(download.nzo, repair=True)
+
+        assert "Post Processing Failed" not in caplog.text
+        assert download.nzo.fail_msg == "Post-processing was aborted"
+        wait_for(lambda: not decoders())
+
+    def test_a_job_cancelled_while_it_waits_its_turn_is_still_post_processed(self, tmp_path, complete_dir):
+        download = self.packed_job(tmp_path, complete_dir, "missing")
+        download.nzo.nzo_id = "waiting"
+        download.nzo.pp_active = False
+        with mock.patch.object(postproc.PostProcessor, "load"):
+            post_processor = postproc.PostProcessor()
+        post_processor.history_queue = [download.nzo]
+
+        assert post_processor.cancel_pp(["waiting"])
+
+        folder = self.process_job(download.nzo, repair=True)
+        assert not download.nzo.fail_msg
+        assert tree(folder) == PACKED
+
+    @pytest.mark.parametrize("cut_short", [(postproc, "parring"), (mappedextraction, "decode_stopped")])
+    def test_post_processing_that_a_shutdown_cuts_short_starts_over(
+        self, tmp_path, monkeypatch, complete_dir, cut_short
+    ):
+        download = self.packed_job(tmp_path, complete_dir, "missing")
+        sabnzbd.Downloader.resume_from_postproc = mock.Mock()
+        # The stand-ins for its par2 files do not load again
+        parfiles = download.nzo.extrapars.copy()
+        with mock.patch.dict(download.nzo.extrapars, clear=True):
+            saved = pickle.dumps(download.nzo)
+        run = getattr(*cut_short)
+
+        def shut_down(nzo, *args):
+            if args != ([],):
+                monkeypatch.setattr(sabnzbd, "__SHUTTING_DOWN__", True)
+                post_processor.stop()
+                mappedextraction.close(nzo)
+            return run(nzo, *args)
+
+        with (
+            mock.patch.multiple(postproc.PostProcessor, load=mock.DEFAULT, save=mock.DEFAULT),
+            mock.patch.object(*cut_short, shut_down),
+            mock.patch.object(sabnzbd, "NzbQueue", create=True),
+            mock.patch.object(sabnzbd, "db_pool", create=True) as db_pool,
+        ):
+            post_processor = postproc.PostProcessor()
+            post_processor.process(download.nzo)
+            post_processor.run()
+
+        db_pool.connection.assert_not_called()
+        assert post_processor.history_queue == [download.nzo]
+        assert os.listdir(complete_dir) == ["_UNPACK_job"]
+
+        monkeypatch.setattr(sabnzbd, "__SHUTTING_DOWN__", False)
+        nzo = RestrictedUnpickler(io.BytesIO(saved)).load()
+        nzo.extrapars = parfiles
+        mappedextraction.reopen(nzo)
+        assert tree(self.process_job(nzo, repair=True)) == PACKED
+        assert nzo.status == Status.COMPLETED
 
     def failed_job(self, tmp_path, complete_dir, failed: Optional[str], missing: int = 0) -> tuple[Download, str]:
         """A job that failed with all but the last articles, returns the folder history gets"""

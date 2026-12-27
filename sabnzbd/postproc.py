@@ -471,8 +471,8 @@ def process_job(nzo: NzbObject) -> Optional[bool]:
         if nzo.direct_unpacker:
             nzo.direct_unpacker.wait()
 
-        # Mapped sets get nothing more, and say which members need repair
-        sabnzbd.mappedextraction.finish(nzo)
+        # Mapped sets get nothing more, but for what par2 repairs
+        sabnzbd.mappedextraction.finish(nzo, before_repair=all_ok and flag_repair)
 
         # Par processing, if enabled
         if all_ok and flag_repair:
@@ -480,6 +480,7 @@ def process_job(nzo: NzbObject) -> Optional[bool]:
             if re_add:
                 # Try to get more par files
                 return False
+            sabnzbd.mappedextraction.finish(nzo)
 
         # If we don't need extra par2, we can disconnect
         if not sabnzbd.NzbQueue.actives(grabs=False) and cfg.autodisconnect():

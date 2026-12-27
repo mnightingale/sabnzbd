@@ -54,4 +54,14 @@ mkdir more && cp set.part0*.rar more && cd more
 par2 create -s1024 -c30 -f4 -n1 set.par2 set.part0*.rar
 mv set.vol04+30.par2 .. && cd .. && rm -r more
 par2 create -s1024 -c30 -n1 mixed.par2 set.part0*.rar readme.nfo
+
+# A compressed set with 30 recovery blocks
+python3 -c "
+import random, rars
+builder = rars.RarBuilder(version='rar50', level=3, volume_size=16384)
+for index in range(3):
+    builder.add_bytes(random.Random(index).randbytes(20000).hex().encode(), f'text{index}.txt', mtime=1700000000)
+builder.write('packed.part01.rar')
+"
+par2 create -s1024 -c30 -n1 packed.par2 packed.part0*.rar
 cd ..

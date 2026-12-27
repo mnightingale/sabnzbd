@@ -31,7 +31,7 @@ import rars
 import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes, test_disk_performance
-from sabnzbd.constants import JOB_ADMIN, MAPPED_FILE, MAPPED_PLACEHOLDER_DIR, MAPPED_VOLUME_COPY_SIZE
+from sabnzbd.constants import JOB_ADMIN, MAPPED_FILE, MAPPED_PLACEHOLDER_DIR, MAPPED_VOLUME_COPY_SIZE, Status
 from sabnzbd.filesystem import clip_path, get_unique_dir, load_data, remove_all, remove_file, renamer
 from sabnzbd.misc import format_time_string, get_all_passwords
 from sabnzbd.nzb import Article, NzbFile, NzbObject
@@ -69,11 +69,13 @@ class VolumeReader(io.RawIOBase):
 class Decoder(threading.Thread):
     """Extracts a mapped set from its first member that is not stored on, as its volumes arrive"""
 
-    def __init__(self, nzo: NzbObject, setname: str, extraction: rars.MappedExtraction):
+    def __init__(self, nzo: NzbObject, setname: str, extraction: rars.MappedExtraction, repaired: bool):
         super().__init__(daemon=True)
         self.nzo = nzo
         self.setname = setname
         self.extraction = extraction
+        # Started once par2 had repaired the mapped set
+        self.repaired = repaired
         # What it extracted, once all of it is in place
         self.files: Optional[list[str]] = None
         self.error: Optional[Exception] = None
@@ -152,8 +154,11 @@ class MappedSet:
         return status
 
     def start_decoder(self, nzo: NzbObject):
-        self.decoder = Decoder(nzo, self.setname, self.extraction)
-        self.decoder.start()
+        repaired = any(nzf.filepath in nzo.par2_rewritten for nzf in self.nzfs)
+        # A decode that failed is started once more after a repair
+        if not self.decoder or (self.decoder.error and repaired and not self.decoder.repaired):
+            self.decoder = Decoder(nzo, self.setname, self.extraction, repaired)
+            self.decoder.start()
 
 
 class MappedSets:
@@ -464,41 +469,64 @@ def hand_over(nzo: NzbObject, setname: str, mapped_set: MappedSet, files: list[s
     logging.info("Mapped extraction completed %s", setname)
 
 
-def decode_stopped(nzo: NzbObject, again: bool = False) -> bool:
-    """Decode each mapped set that has all its bytes and stopped at a member that is not stored, one
-    that failed only if again, and wait for all being decoded. False once post-processing is cancelled."""
-    if not nzo.pp_active:
-        return False
-    with nzo.mapped_sets.lock:
-        for mapped_set in nzo.mapped_sets.sets.values():
-            if mapped_set.files is None and mapped_set.extraction.status().state is rars.MappedSetState.STOPPED:
-                if not mapped_set.decoder or (again and mapped_set.decoder.error):
+def decode_stopped(nzo: NzbObject, mapped_sets: list[MappedSet]) -> bool:
+    """Decode each of the mapped sets that has all its bytes and stopped at a member that is not stored,
+    and wait for them. False once post-processing is cancelled."""
+    while nzo.pp_active:
+        with nzo.mapped_sets.lock:
+            for mapped_set in mapped_sets:
+                if mapped_set.files is None and mapped_set.extraction.status().state is rars.MappedSetState.STOPPED:
                     mapped_set.start_decoder(nzo)
-        decoders = [mapped_set.decoder for mapped_set in nzo.mapped_sets.sets.values() if mapped_set.decoder]
+            decoders = [mapped_set.decoder for mapped_set in mapped_sets if mapped_set.decoder]
+        decoders = [decoder for decoder in decoders if decoder.is_alive()]
+        if not decoders:
+            return True
 
-    for decoder in decoders:
-        while decoder.is_alive():
-            nzo.set_action_line(T("Unpacking"), progress(nzo))
-            decoder.join(timeout=1)
-    return nzo.pp_active
+        nzo.status = Status.EXTRACTING
+        for decoder in decoders:
+            while decoder.is_alive():
+                nzo.set_action_line(T("Unpacking"), progress(nzo))
+                decoder.join(timeout=1)
+    return False
 
 
-def finish(nzo: NzbObject):
+def par2_covers(nzo: NzbObject, setname: str, mapped_set: MappedSet) -> bool:
+    """Whether par2 finds every volume of the mapped set by name, to repair it through its mapped volumes"""
+    volumes = sum(name == setname for name in nzo.mapped_sets.setnames.values())
+    return len(mapped_set.nzfs) == volumes and all(
+        nzo.par2_file_size(nzf.filename) is not None for nzf in mapped_set.nzfs
+    )
+
+
+def finish(nzo: NzbObject, before_repair: bool = False):
     """Tell each mapped set nothing more is coming, and wait for those being decoded. A set whose
     members are all in place is handed to unpacking as finished, one that wrote no member or needs
-    another password is left as plain volume files to unpack."""
+    another password is left as plain volume files to unpack. Before repair, a set par2 covers is left
+    as it is, so a decode that waits for a missing article carries on once par2 repaired it."""
     if not (mapped := nzo.mapped_sets):
         return
 
     with mapped.lock:
-        for mapped_set in mapped.sets.values():
-            if mapped_set.files is None:
-                mapped_set.extraction.finish()
-    if not decode_stopped(nzo):
+        ending = {
+            setname: mapped_set
+            for setname, mapped_set in mapped.sets.items()
+            if setname not in mapped.finished and not (before_repair and par2_covers(nzo, setname, mapped_set))
+        }
+        try:
+            for mapped_set in ending.values():
+                if mapped_set.files is None:
+                    mapped_set.extraction.finish()
+        except ValueError:
+            if nzo.pp_active:
+                # Closed by a shutdown
+                raise
+            logging.debug("Mapped sets of %s were closed, its post-processing was cancelled", nzo.final_name)
+            return
+    if not decode_stopped(nzo, list(ending.values())):
         return
 
     with nzo.lock, mapped.lock:
-        for setname, mapped_set in list(mapped.sets.items()):
+        for setname, mapped_set in ending.items():
             if mapped_set.files is not None:
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
                 continue
@@ -520,12 +548,11 @@ def finish(nzo: NzbObject):
 
 
 def complete_sets(nzo: NzbObject) -> bool:
-    """Hand each mapped set left after repair to unpacking, decoding the rest of one that
-    stopped at a compressed member first. False when a set could not be completed."""
+    """Hand each mapped set left after repair to unpacking. False when one could not be completed."""
     if not (mapped := nzo.mapped_sets):
         return True
 
-    if not decode_stopped(nzo, again=True):
+    if not nzo.pp_active:
         return False
 
     with nzo.lock, mapped.lock:
