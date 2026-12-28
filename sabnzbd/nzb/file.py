@@ -112,6 +112,7 @@ class NzbFile(TryList):
         "ready_bytes",
         "next_assemble",
         "mapped_volume",
+        "adopt_as",
     )
 
     def __init__(self, date, subject, raw_article_db, file_bytes, nzo):
@@ -125,6 +126,8 @@ class NzbFile(TryList):
         # When the assembler writes what is ready, even if that is little
         self.next_assemble: float = 0.0
         self.mapped_volume: Optional[rars.MappedVolume] = None
+        # The name par2 has for a plain file that waits to be taken into its mapped set
+        self.adopt_as: Optional[str] = None
 
         self.date: datetime.datetime = date
         self.type: Optional[str] = None
@@ -417,8 +420,10 @@ class NzbFile(TryList):
         """The writer of this file, shared by everything that writes to it.
 
         A stream gets no new writer once the file or job is finished, or with too many files
-        open, and nothing gets one once the job is deleted.
+        open, and none while the file waits to be adopted. Nothing gets one once the job is deleted.
         """
+        if stream and self.adopt_as:
+            return None
         if (writer := WRITERS.get(self.nzf_id)) is None or writer.closed:
             if stream and (self.deleted or self.nzo.removed_from_queue or len(WRITERS) >= ASSEMBLER_MAX_STREAM_WRITERS):
                 return None
@@ -583,6 +588,7 @@ class NzbFile(TryList):
         self.ready_bytes = 0
         self.next_assemble = 0.0
         self.mapped_volume = None
+        self.adopt_as = None
         if isinstance(self.articles, list):
             # Converted from list to dict
             self.articles = {x: x for x in self.articles}

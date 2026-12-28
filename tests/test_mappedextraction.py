@@ -29,6 +29,7 @@ import shutil
 import os
 import pickle
 import random
+import struct
 import tempfile
 import threading
 import time
@@ -44,14 +45,16 @@ import sabctools
 
 import sabnzbd
 import sabnzbd.cfg as cfg
-from sabnzbd import mappedextraction, par2repair, postproc
+from sabnzbd import mappedextraction, newsunpack, par2repair, postproc
 from sabnzbd.api import _api_history_delete
 from sabnzbd.assembler import Assembler
 from sabnzbd.constants import JOB_ADMIN, Status
-from sabnzbd.decoder import decode_yenc
+from sabnzbd.decoder import decode, decode_yenc
+from sabnzbd.directunpacker import ACTIVE_UNPACKERS, DirectUnpacker
 from sabnzbd.filesystem import RestrictedUnpickler
 from sabnzbd.newsunpack import par2_repair, unpacker
 from sabnzbd.nzb import Article, NzbFile, NzbObject
+from sabnzbd.newswrapper import NewsWrapper
 from sabnzbd.nzb.file import KEPT_WRITERS, WRITERS, close_all_writers
 from sabnzbd.par2file import parse_par2_file
 from tests.testhelper import SAB_BASE_DIR, FakeHistoryDB, wait_for
@@ -127,6 +130,34 @@ def split_crcs(data: bytes, offset: int, block_size: int) -> array.array:
     return crcs
 
 
+def par2_index(files: dict[str, bytes], block_size: int = PAR2_BLOCK_SIZE) -> bytes:
+    """A par2 set of these files without recovery blocks"""
+    described = []
+    for name, data in files.items():
+        hash16k = hashlib.md5(data[:16384]).digest()
+        length = struct.pack("<Q", len(data))
+        raw_name = name.encode()
+        file_id = hashlib.md5(hash16k + length + raw_name).digest()
+        padded_name = raw_name.ljust(-(-len(raw_name) // 4) * 4, b"\0")
+        checksums = b""
+        for offset in range(0, len(data), block_size):
+            block = data[offset : offset + block_size].ljust(block_size, b"\0")
+            checksums += hashlib.md5(block).digest() + struct.pack("<I", crc32(block))
+        described.append((file_id, hashlib.md5(data).digest() + hash16k + length + padded_name, checksums))
+    described.sort()
+
+    main = struct.pack("<QI", block_size, len(files)) + b"".join(file_id for file_id, _, _ in described)
+    packets = [(b"PAR 2.0\0Main\0\0\0\0", main)]
+    for file_id, description, checksums in described:
+        packets.append((b"PAR 2.0\0FileDesc", file_id + description))
+        packets.append((b"PAR 2.0\0IFSC\0\0\0\0", file_id + checksums))
+    index = b""
+    for kind, body in packets:
+        hashed = hashlib.md5(main).digest() + kind + body
+        index += b"PAR2\0PKT" + struct.pack("<Q", 32 + len(hashed)) + hashlib.md5(hashed).digest() + hashed
+    return index
+
+
 def fail(article: Article):
     """Mark an article as one no server has intact"""
     article.failed = True
@@ -167,6 +198,20 @@ def open_journals(admin_path: str) -> list[str]:
     return sorted(volumes)
 
 
+def receive(decoder: sabctools.Decoder, article: Article, data: bytes, size: int):
+    """The response with this article of a file of this size"""
+    body, crc = sabctools.yenc_encode(data)
+    begin = article.data_begin
+    response = (
+        f"222 0 <{article.article}>\r\n\r\n"
+        f"=ybegin part=1 line=128 size={size} name={article.nzf.filename}\r\n"
+        f"=ypart begin={begin + 1} end={begin + len(data)}\r\n"
+    ).encode()
+    response += body + f"\r\n=yend size={len(data)} part=1 pcrc32={crc:08x}\r\n.\r\n".encode()
+    memoryview(decoder)[: len(response)] = response
+    decoder.process(len(response))
+
+
 class Download:
     """A job of RAR volumes whose articles the assembler writes as the downloader hands them over"""
 
@@ -178,6 +223,7 @@ class Download:
         posted_names: Optional[dict[str, str]] = None,
         named_late: frozenset[str] = frozenset(),
         block_size: Optional[int] = None,
+        with_paths: bool = True,
     ):
         self.volumes = volumes
         self.extraction_path = os.path.join(tmp_path, "complete", "_UNPACK_job")
@@ -225,7 +271,7 @@ class Download:
             # Found when the job is added
             mappedextraction.find_sets(self.nzo)
             for nzf in self.nzo.files:
-                assert nzf.prepare_filepath()
+                assert not with_paths or nzf.prepare_filepath()
 
     def path(self, name: str) -> str:
         return os.path.join(self.nzo.download_path, name)
@@ -235,17 +281,8 @@ class Download:
         for article, data in self.articles:
             if article.data_begin == 0:
                 article.lowest_partnum = True
-                body, crc = sabctools.yenc_encode(data)
-                size = len(self.volumes[article.nzf.filename])
                 decoder = sabctools.Decoder(1024 * 1024)
-                response = (
-                    f"222 0 <{article.article}>\r\n\r\n"
-                    f"=ybegin part=1 line=128 size={size} name={article.nzf.filename}\r\n"
-                    f"=ypart begin=1 end={len(data)}\r\n"
-                ).encode()
-                response += body + f"\r\n=yend size={len(data)} part=1 pcrc32={crc:08x}\r\n.\r\n".encode()
-                memoryview(decoder)[: len(response)] = response
-                decoder.process(len(response))
+                receive(decoder, article, data, len(self.volumes[article.nzf.filename]))
                 assert decode_yenc(article, next(decoder)) == data
 
     def extracted(self, names: Iterable[str]) -> list[str]:
@@ -318,6 +355,93 @@ class Download:
             article.decoded = True
             article.crc32 = crc32(data)
         self.write(articles)
+
+
+class ObfuscatedDownload(Download):
+    """A job posted under random names, with a par2 index that names its files once it has arrived"""
+
+    def __init__(self, tmp_path, volumes: dict[str, bytes], index: Optional[bytes] = None, **options):
+        files = {**volumes, "index.par2": index or par2_index(volumes)}
+        posted_names = {name: random.Random(name).randbytes(16).hex() for name in volumes}
+        posted_names["index.par2"] = "index.par2"
+        options.setdefault("block_size", PAR2_BLOCK_SIZE)
+        super().__init__(
+            tmp_path, files, posted_names=posted_names, named_late=frozenset(files), with_paths=False, **options
+        )
+        # The recovery files post-processing gets
+        self.parfiles = ()
+        # By the name the par2 has for them
+        self.by_name = dict(zip(files, self.nzo.files))
+        self.names = {nzf.nzf_id: name for name, nzf in self.by_name.items()}
+        self.nzo.repair = self.nzo.delete = True
+        for article, _ in self.articles:
+            article.decoded = False
+        sabnzbd.Downloader.paused = True
+
+    def save(self) -> bytes:
+        for nzf in self.by_name.values():
+            nzf.flush_writer()
+        return pickle.dumps(self.nzo)
+
+    def restart(self, saved: Optional[bytes] = None):
+        """Load the job as it is, or as it was saved before a crash"""
+        pieces = {(article.nzf.nzf_id, article.article): data for article, data in self.articles}
+        unpack_dir_info = self.nzo.unpack_dir_info
+        saved = saved or self.save()
+        close_all_writers()
+        WRITERS.clear()
+        mappedextraction.close(self.nzo)
+        self.nzo = RestrictedUnpickler(io.BytesIO(saved)).load()
+        # A crash leaves the folder it extracted into to the job that had it
+        self.nzo.unpack_dir_info = unpack_dir_info
+        mappedextraction.reopen(self.nzo)
+        self.nzo.reset_lost_articles()
+        self.by_name = {self.names[nzf_id]: nzf for nzf_id, nzf in self.nzo.files_table.items()}
+        self.articles = [
+            (article, pieces[nzf.nzf_id, article.article])
+            for nzf in self.by_name.values()
+            for article in nzf.decodetable
+        ]
+
+    def of(self, *names: str) -> list[tuple[Article, bytes]]:
+        """The articles of these files"""
+        nzfs = [self.by_name[name] for name in names]
+        return [(article, data) for article, data in self.articles if article.nzf in nzfs]
+
+    def arrive(self, articles: list[tuple[Article, bytes]]):
+        """Articles written as the article cache does, each made known to the assembler"""
+        for article, data in articles:
+            article.decoded = True
+            self.write([(article, data)])
+            sabnzbd.Assembler.process(self.nzo, article.nzf, article=article)
+        self.run_assembler()
+
+    @staticmethod
+    def run_assembler():
+        """What the assembler thread does with all it was given"""
+        sabnzbd.Assembler.stop()
+        sabnzbd.Assembler.run()
+        assert sabnzbd.Assembler.queue.empty()
+
+    def finish(self, *names: str):
+        """The last pass over each of these files, all of their articles are in"""
+        for name in names:
+            nzf = self.by_name[name]
+            self.nzo.remove_nzf(nzf)
+            sabnzbd.Assembler.process(self.nzo, nzf, file_done=True)
+        self.run_assembler()
+
+    def load_index(self):
+        self.arrive(self.of("index.par2"))
+        self.finish("index.par2")
+
+    def finish_volumes(self):
+        """Every article that has not arrived yet does, out of order, and each volume is finished"""
+        names = [name for name in self.volumes if name != "index.par2"]
+        articles = [item for item in self.of(*names) if not item[0].decoded and not item[0].failed]
+        random.Random(7).shuffle(articles)
+        self.arrive(articles)
+        self.finish(*(name for name in names if self.by_name[name] in self.nzo.files))
 
 
 @pytest.fixture
@@ -688,24 +812,6 @@ class TestNotMapped:
                 assert file.read() == data
         assert all(nzf.mapped_volume is None for nzf in download.nzo.files)
 
-    def test_with_the_special_off(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(cfg.mapped_extraction, "get", lambda: False)
-        self.written_as_plain_files(Download(tmp_path, build_set(MEMBERS)))
-
-    @pytest.mark.usefixtures("mapped_on")
-    def test_an_obfuscated_job(self, tmp_path):
-        volumes = build_set(MEMBERS)
-        obfuscated = {
-            f"{random.Random(index).randbytes(12).hex()}": data for index, data in enumerate(volumes.values())
-        }
-        self.written_as_plain_files(Download(tmp_path, obfuscated))
-
-    @pytest.mark.usefixtures("mapped_on")
-    def test_a_job_that_is_not_unpacked(self, tmp_path):
-        download = Download(tmp_path, build_set(MEMBERS))
-        download.nzo.unpack = False
-        self.written_as_plain_files(download)
-
     @pytest.mark.usefixtures("mapped_on")
     @pytest.mark.parametrize("version, encrypt_headers", [("rar50", False), ("rar50", True), ("rar29", False)])
     def test_a_set_no_password_is_known_to_fit(self, tmp_path, password_file, version, encrypt_headers):
@@ -879,8 +985,84 @@ class TestPostProcessing:
         assert tree(download.nzo.download_path) == {"set.part99.rar": stray}
 
 
+class PostProcessing:
+    def add_parfiles(self, download: Download, setname: str, *names: str):
+        """par2 files downloaded for the set"""
+        for name in names:
+            shutil.copy(os.path.join(FIXTURES, name), download.path(name))
+            download.nzo.extrapars.setdefault(setname, []).append(
+                SimpleNamespace(filename=name, completed=True, blocks=0)
+            )
+
+    def process_job(
+        self, nzo: NzbObject, failed: Optional[str] = None, repair: bool = False, unpack: bool = True
+    ) -> str:
+        """Post-process a job, that failed to verify or to unpack if given, returns the folder history gets"""
+        nzo.final_name = "job"
+        nzo.fail_msg = ""
+        nzo.pp_active = True
+        nzo.repair = repair or unpack
+        nzo.unpack = nzo.delete = unpack
+        nzo.finished_files = list(nzo.files_table.values())
+
+        def run_unpacker(*args):
+            error, newfiles = unpacker(*args)
+            return error or failed == "unpack", newfiles
+
+        parring = postproc.parring
+        if not repair:
+            parring = mock.Mock(return_value=(failed == "verify", False))
+        with (
+            mock.patch.multiple(
+                postproc,
+                parring=parring,
+                unpacker=run_unpacker,
+                try_alt_nzb=mock.DEFAULT,
+                notifier=mock.DEFAULT,
+                history_updated=mock.DEFAULT,
+            ),
+            mock.patch.object(sabnzbd, "NzbQueue", create=True),
+            mock.patch.object(sabnzbd, "db_pool", create=True) as db_pool,
+        ):
+            postproc.process_job(nzo)
+        history_db = db_pool.connection.return_value.__enter__.return_value
+        return history_db.add_history_db.call_args.args[1]
+
+    def retried(self, download: Download, posted_names: Optional[dict[str, str]] = None) -> NzbObject:
+        """The job a retry from history makes again from its NZB, over the same folder"""
+        nzo = NzbObject("job.nzb")
+        nzo.download_path = download.nzo.download_path
+        nzo.unpack = True
+        nzo.renames = download.nzo.renames
+        for nzf in download.nzo.files_table.values():
+            posted_name = (posted_names or {}).get(nzf.filename, nzf.filename)
+            fresh = NzbFile(nzo.avg_date, f'"{posted_name}" yEnc (1/1)', [[None, None]], nzf.bytes, nzo)
+            fresh.type = "yenc"
+            fresh.articles.clear()
+            fresh.decodetable.clear()
+            for article in nzf.decodetable:
+                again = Article(article.article, article.bytes, fresh)
+                fresh.articles[again] = again
+                fresh.decodetable.append(again)
+            fresh.import_finished = True
+            nzo.files.append(fresh)
+            nzo.files_table[fresh.nzf_id] = fresh
+        mappedextraction.restore(nzo)
+        return nzo
+
+    @pytest.fixture
+    def complete_dir(self, tmp_path, monkeypatch) -> str:
+        path = os.path.join(tmp_path, "complete")
+        sorter = SimpleNamespace(sorter_active=False)
+        monkeypatch.setattr(mappedextraction, "get_complete_directory", lambda nzo: (path, sorter, True))
+        monkeypatch.setattr(postproc, "get_complete_directory", lambda nzo: (path, sorter, True))
+        monkeypatch.setattr(postproc, "points_into_program_dir", lambda *args, **kwargs: False)
+        monkeypatch.setattr(cfg.deobfuscate_final_filenames, "get", lambda: False)
+        return path
+
+
 @pytest.mark.usefixtures("mapped_on", "assembler")
-class TestRepair:
+class TestRepair(PostProcessing):
     def downloaded(
         self,
         tmp_path,
@@ -903,14 +1085,6 @@ class TestRepair:
         download.finish_files()
         download.end()
         return download
-
-    def add_parfiles(self, download: Download, setname: str, *names: str):
-        """par2 files downloaded for the set"""
-        for name in names:
-            shutil.copy(os.path.join(FIXTURES, name), download.path(name))
-            download.nzo.extrapars.setdefault(setname, []).append(
-                SimpleNamespace(filename=name, completed=True, blocks=0)
-            )
 
     def test_missing_articles_are_repaired_through_the_mapped_volumes(self, tmp_path, caplog):
         download = self.downloaded(tmp_path, missing=(("set.part02.rar", 3000), ("set.part04.rar", 9000)))
@@ -1092,27 +1266,6 @@ class TestRepair:
 
         assert tree(download.nzo.download_path)["readme.nfo"] == fixture_files("readme.nfo")["readme.nfo"]
 
-    def retried(self, download: Download) -> NzbObject:
-        """The job a retry from history makes again from its NZB, over the same folder"""
-        nzo = NzbObject("job.nzb")
-        nzo.download_path = download.nzo.download_path
-        nzo.unpack = True
-        nzo.renames = download.nzo.renames
-        for nzf in download.nzo.files:
-            fresh = NzbFile(nzo.avg_date, f'"{nzf.filename}" yEnc (1/1)', [[None, None]], nzf.bytes, nzo)
-            fresh.type = "yenc"
-            fresh.articles.clear()
-            fresh.decodetable.clear()
-            for article in nzf.decodetable:
-                again = Article(article.article, article.bytes, fresh)
-                fresh.articles[again] = again
-                fresh.decodetable.append(again)
-            fresh.import_finished = True
-            nzo.files.append(fresh)
-            nzo.files_table[fresh.nzf_id] = fresh
-        mappedextraction.restore(nzo)
-        return nzo
-
     @pytest.mark.parametrize("kind", ["missing", "damaged"])
     def test_a_failed_job_retried_from_history_repairs_through_the_same_mapped_set(self, tmp_path, kind):
         missing = (("set.part02.rar", 3000), ("set.part04.rar", 9000))
@@ -1136,50 +1289,6 @@ class TestRepair:
         download.unpacked()
         assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == []
-
-    def process_job(
-        self, nzo: NzbObject, failed: Optional[str] = None, repair: bool = False, unpack: bool = True
-    ) -> str:
-        """Post-process a job, that failed to verify or to unpack if given, returns the folder history gets"""
-        nzo.final_name = "job"
-        nzo.fail_msg = ""
-        nzo.pp_active = True
-        nzo.repair = repair or unpack
-        nzo.unpack = nzo.delete = unpack
-        nzo.finished_files = list(nzo.files_table.values())
-
-        def run_unpacker(*args):
-            error, newfiles = unpacker(*args)
-            return error or failed == "unpack", newfiles
-
-        parring = postproc.parring
-        if not repair:
-            parring = mock.Mock(return_value=(failed == "verify", False))
-        with (
-            mock.patch.multiple(
-                postproc,
-                parring=parring,
-                unpacker=run_unpacker,
-                try_alt_nzb=mock.DEFAULT,
-                notifier=mock.DEFAULT,
-                history_updated=mock.DEFAULT,
-            ),
-            mock.patch.object(sabnzbd, "NzbQueue", create=True),
-            mock.patch.object(sabnzbd, "db_pool", create=True) as db_pool,
-        ):
-            postproc.process_job(nzo)
-        history_db = db_pool.connection.return_value.__enter__.return_value
-        return history_db.add_history_db.call_args.args[1]
-
-    @pytest.fixture
-    def complete_dir(self, tmp_path, monkeypatch) -> str:
-        path = os.path.join(tmp_path, "complete")
-        sorter = SimpleNamespace(sorter_active=False)
-        monkeypatch.setattr(mappedextraction, "get_complete_directory", lambda nzo: (path, sorter, True))
-        monkeypatch.setattr(postproc, "get_complete_directory", lambda nzo: (path, sorter, True))
-        monkeypatch.setattr(postproc, "points_into_program_dir", lambda *args, **kwargs: False)
-        monkeypatch.setattr(cfg.deobfuscate_final_filenames, "get", lambda: False)
-        return path
 
     def packed_job(self, tmp_path, complete_dir, kind: str) -> Download:
         """A compressed set downloaded with one article missing, damaged, or wrong as only the par2 knows"""
@@ -1434,6 +1543,33 @@ class TestRepair:
         assert download.nzo.status == Status.COMPLETED
         left = {name: data for name, data in tree(storage).items() if not name.endswith(".par2")}
         assert left == download.volumes
+
+    @pytest.mark.parametrize("restart", [False, True])
+    def test_a_set_with_a_volume_only_named_by_its_yenc_header_is_unpacked_as_files(
+        self, tmp_path, complete_dir, restart
+    ):
+        volumes = build_set(MEMBERS)
+        volumes = {name.replace("set.", "Great.Movie."): data for name, data in volumes.items()}
+        name = "Great.Movie.part03.rar"
+        posted_names = {**dict(zip(volumes, volumes)), name: random.Random(name).randbytes(16).hex()}
+        download = Download(
+            tmp_path, volumes, posted_names=posted_names, named_late=frozenset(volumes), with_paths=False
+        )
+        (nzf,) = [nzf for nzf in download.nzo.files if nzf.filename == posted_names[name]]
+        download.nzo.verify_nzf_filename(nzf, name)
+        assert nzf.filename == name
+        for nzf in download.nzo.files:
+            assert nzf.prepare_filepath()
+        articles = download.articles
+        download.write(articles[::2])
+        if restart:
+            download.restart()
+
+        download.fetch(download.to_fetch())
+        download.finish_files()
+
+        assert tree(self.process_job(download.nzo)) == MEMBERS
+        assert download.nzo.status == Status.COMPLETED
 
     def failed_job(self, tmp_path, complete_dir, failed: Optional[str], missing: int = 0) -> tuple[Download, str]:
         """A job that failed with all but the last articles, returns the folder history gets"""
@@ -1699,3 +1835,653 @@ class TestRestart:
 
         assert not download.nzo.mapped_sets.sets
         assert os.path.exists(other_job)
+
+
+KINDS = pytest.mark.parametrize("level, members", [(0, MEMBERS), (3, PACKED)], ids=["stored", "compressed"])
+
+
+@pytest.mark.usefixtures("mapped_on", "assembler")
+class TestObfuscated(PostProcessing):
+    @pytest.fixture(autouse=True)
+    def folders(self, complete_dir, monkeypatch):
+        monkeypatch.setattr(sabnzbd, "NzbQueue", SimpleNamespace(end_job=mock.Mock()), raising=False)
+        yield
+        for thread in threading.enumerate():
+            if isinstance(thread, DirectUnpacker):
+                thread.abort()
+
+    @pytest.fixture
+    def written_out(self, monkeypatch):
+        """The volumes of mapped sets written as plain volume files"""
+        write_volume_file = mock.Mock(wraps=mappedextraction.write_volume_file)
+        monkeypatch.setattr(mappedextraction, "write_volume_file", write_volume_file)
+        return write_volume_file
+
+    @pytest.fixture
+    def rar_extract(self, monkeypatch):
+        """What is unpacked from volume files"""
+        rar_extract = mock.Mock(wraps=newsunpack.rar_extract)
+        monkeypatch.setattr(newsunpack, "rar_extract", rar_extract)
+        return rar_extract
+
+    PAR2_SETS = {
+        "set": (VOLUMES, "set.par2", ("set.vol00+04.par2", "set.vol04+30.par2"), MEMBERS),
+        "packed": (PACKED_VOLUMES, "packed.par2", ("packed.vol00+30.par2",), PACKED),
+    }
+
+    def repairable(self, tmp_path, setname: str, **options) -> ObfuscatedDownload:
+        volumes, index, parfiles, _ = self.PAR2_SETS[setname]
+        download = ObfuscatedDownload(tmp_path, fixture_files(*volumes), index=fixture_files(index)[index], **options)
+        download.parfiles = parfiles
+        return download
+
+    def processed(self, download: ObfuscatedDownload) -> dict[str, bytes]:
+        """What post-processing the job leaves in the complete folder"""
+        download.nzo.removed_from_queue = True
+        self.add_parfiles(download, "index", *download.parfiles)
+        storage = self.process_job(download.nzo, repair=True)
+        assert download.nzo.status == Status.COMPLETED, download.nzo.fail_msg
+        return tree(storage)
+
+    @KINDS
+    def test_a_set_is_extracted_by_the_names_in_the_par2_index(
+        self, tmp_path, written_out, rar_extract, level, members
+    ):
+        download = ObfuscatedDownload(tmp_path, build_set(members, level=level))
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert os.listdir(download.nzo.download_path) == ["index.par2"]
+        assert self.processed(download) == members
+        written_out.assert_not_called()
+        rar_extract.assert_not_called()
+
+    def test_two_sets_in_one_par2_index_are_mapped_as_two(self, tmp_path, written_out, rar_extract):
+        other = {"other.bin": random.Random(9).randbytes(40_000)}
+        volumes = build_set(MEMBERS)
+        for name, data in build_set(other).items():
+            volumes[name.replace("set.", "second.")] = data
+        download = ObfuscatedDownload(tmp_path, volumes)
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert sorted(download.nzo.mapped_sets.sets) == ["second", "set"]
+        assert self.processed(download) == {**MEMBERS, **other}
+        written_out.assert_not_called()
+        rar_extract.assert_not_called()
+
+    def test_a_volume_that_has_its_name_from_a_yenc_header_is_placed(self, tmp_path, written_out):
+        volumes = build_set(MEMBERS)
+        volumes = {name.replace("set.", "Great.Movie."): data for name, data in volumes.items()}
+        download = ObfuscatedDownload(tmp_path, volumes)
+        name = "Great.Movie.part03.rar"
+        nzf = download.by_name[name]
+        # As a later article of the file is decoded before its first
+        download.nzo.verify_nzf_filename(nzf, name)
+        assert nzf.filename == name
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert nzf.filename == name
+        assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
+
+    @staticmethod
+    def stream_all(download: ObfuscatedDownload, articles: list[tuple[Article, bytes]]):
+        """Articles that decoder streams wrote, which are never in memory as a whole"""
+        download.arrive(articles)
+        for article, _ in articles:
+            article.decoded = False
+
+    def assert_not_mapped(self, download: ObfuscatedDownload, reason: str, caplog):
+        """The job is unpacked from plain volume files, and the log says why"""
+        assert reason in caplog.text
+        assert all(nzf.mapped_volume is None for nzf in download.by_name.values())
+        assert self.processed(download) == MEMBERS
+
+    def test_a_set_with_a_finished_volume_is_not_mapped(self, tmp_path, caplog):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        download.arrive(download.of("set.part05.rar"))
+        download.finish("set.part05.rar")
+
+        download.load_index()
+        download.finish_volumes()
+
+        self.assert_not_mapped(download, "Not mapping RAR set set of job, a volume has already finished", caplog)
+
+    @pytest.mark.parametrize(
+        "setting, reason",
+        [("direct_write", "direct_write is off"), ("flat_unpack", "flat_unpack is on")],
+    )
+    def test_a_set_is_not_mapped_with_settings_it_does_not_work_with(
+        self, tmp_path, monkeypatch, caplog, setting, reason
+    ):
+        monkeypatch.setattr(getattr(cfg, setting), "get", lambda: setting == "flat_unpack")
+        volumes = build_set(MEMBERS)
+        download = ObfuscatedDownload(tmp_path, volumes)
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert reason in caplog.text
+        assert all(nzf.mapped_volume is None for nzf in download.by_name.values())
+        plain = tree(download.nzo.download_path)
+        assert {name: plain[name] for name in volumes} == volumes
+
+    @pytest.mark.parametrize(
+        "unpack, one_folder, reason",
+        [(False, False, "the job is not unpacked"), (True, True, "the job has no folder of its own")],
+    )
+    def test_a_set_that_is_not_unpacked_in_a_folder_of_its_own_is_not_mapped(
+        self, tmp_path, caplog, unpack, one_folder, reason
+    ):
+        volumes = build_set(MEMBERS)
+        download = ObfuscatedDownload(tmp_path, volumes)
+        download.nzo.unpack = unpack
+        download.nzo.unpack_dir_info = (download.extraction_path, download.extraction_path, None, one_folder, None)
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert f"Not mapping RAR set set of job, {reason}" in caplog.text
+        assert all(nzf.mapped_volume is None for nzf in download.by_name.values())
+        plain = tree(download.nzo.download_path)
+        assert {name: plain[name] for name in volumes} == volumes
+
+    def test_a_job_that_is_not_yenc_is_not_mapped(self, tmp_path, caplog):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        download.by_name["set.part01.rar"].type = "uu"
+
+        download.load_index()
+
+        assert "Not mapping RAR set set of job, its files are not yEnc" in caplog.text
+        assert not download.nzo.mapped_sets
+
+    def test_a_retried_job_that_had_no_mapped_sets_is_not_mapped(self, tmp_path, caplog):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        download.nzo.reuse = download.nzo.download_path
+
+        mappedextraction.restore(download.nzo)
+        download.load_index()
+
+        assert "Not mapping the RAR sets of job, a retry only carries on with those it had" in caplog.text
+        assert not download.nzo.mapped_sets
+
+    def test_a_set_only_a_second_par2_index_lists_is_not_mapped(self, tmp_path, caplog):
+        volumes = build_set(MEMBERS)
+        other = {
+            name.replace("set.", "second."): random.Random(index).randbytes(5000) for index, name in enumerate(volumes)
+        }
+        download = ObfuscatedDownload(tmp_path, {**volumes, **other}, index=par2_index(volumes))
+        download.load_index()
+
+        path = download.path("other.par2")
+        with open(path, "wb") as file:
+            file.write(par2_index(other))
+        nzf = NzbFile(download.nzo.avg_date, '"other.par2" yEnc (1/1)', [], 1, download.nzo)
+        download.nzo.handle_par2(nzf, path)
+
+        assert "Not mapping RAR set second of job, the job already has mapped sets" in caplog.text
+        assert download.nzo.mapped_sets.from_par2 == {"set"}
+
+    def test_a_set_listed_in_two_folders_is_not_mapped(self, tmp_path, caplog):
+        volumes = build_set(MEMBERS)
+        names = list(volumes)
+        volumes = {
+            f"{name}/{names[0]}": random.Random(index).randbytes(20_000) for index, name in enumerate(("one", "two"))
+        }
+        download = ObfuscatedDownload(tmp_path, volumes)
+
+        download.load_index()
+
+        assert "Not mapping RAR set set of job, it is listed in more than one folder" in caplog.text
+        assert not download.nzo.mapped_sets
+
+    def test_an_obfuscated_job_without_a_par2_index_is_not_mapped(self, tmp_path, caplog):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        assert "No RAR sets to map by the NZB names of job" in caplog.text
+
+        download.finish_volumes()
+
+        assert not download.nzo.mapped_sets
+        assert all(nzf.mapped_volume is None for nzf in download.by_name.values())
+
+    def test_with_the_special_off_nothing_is_mapped_or_logged(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(cfg.mapped_extraction, "get", lambda: False)
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert "RAR sets to map" not in caplog.text
+        self.assert_not_mapped(download, "", caplog)
+
+    @pytest.fixture
+    def taken_in(self, monkeypatch) -> dict[str, Optional[list[tuple[int, int]]]]:
+        """The ranges read back from the plain file of each volume that was mapped, None without a file"""
+        taken_in = {}
+        volume = rars.MappedExtraction.volume
+
+        def record(extraction, path, *args, present=None, **kwargs):
+            taken_in[os.path.basename(path)] = present
+            return volume(extraction, path, *args, present=present, **kwargs)
+
+        monkeypatch.setattr(rars.MappedExtraction, "volume", record)
+        return taken_in
+
+    @pytest.mark.parametrize("yenc_name", [False, True], ids=["posted name", "name from yEnc"])
+    @KINDS
+    def test_volumes_already_begun_are_taken_into_their_set(
+        self, tmp_path, written_out, rar_extract, taken_in, level, members, yenc_name
+    ):
+        volumes = build_set(members, level=level)
+        volumes = {name.replace("set.", "Great.Movie."): data for name, data in volumes.items()}
+        first, second, *_ = names = list(volumes)
+        download = ObfuscatedDownload(tmp_path, volumes)
+        if yenc_name:
+            for name in names:
+                download.nzo.verify_nzf_filename(download.by_name[name], name)
+        # Two runs of articles of one volume are on disk, and a file is there for another with nothing written
+        begun = download.of(first)
+        download.arrive([begun[0], begun[3], begun[4]])
+        assert download.by_name[second].prepare_filepath()
+        Assembler.open(download.by_name[second], True)
+        plain = [download.by_name[name].filepath for name in (first, second)]
+        assert all(map(os.path.exists, plain))
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert taken_in == {**dict.fromkeys(names), first: [(0, 3000), (9000, 6000)], second: []}
+        assert [nzf.filename for nzf in download.by_name.values()] == [*names, "index.par2"]
+        assert not any(map(os.path.exists, plain))
+        assert self.processed(download) == members
+        written_out.assert_not_called()
+        rar_extract.assert_not_called()
+
+    def test_a_volume_with_a_path_but_no_file_yet_is_mapped(self, tmp_path, written_out, taken_in):
+        volumes = build_set(MEMBERS)
+        download = ObfuscatedDownload(tmp_path, volumes)
+        for name in volumes:
+            assert download.by_name[name].prepare_filepath()
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert taken_in == dict.fromkeys(volumes)
+        assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
+
+    @pytest.fixture
+    def streaming(self, monkeypatch) -> mock.Mock:
+        """Articles are streamed to their file where that is allowed. Returns what registers each one"""
+        monkeypatch.setattr(cfg.direct_decode, "get", lambda: True)
+        monkeypatch.setattr(sabnzbd, "WriteMonitor", SimpleNamespace(allow_direct_decode=True), raising=False)
+        cached = {}
+        sabnzbd.ArticleCache.save_article = cached.__setitem__
+        sabnzbd.ArticleCache.load_article = lambda article: cached.pop(article, None)
+        register_article = mock.Mock(
+            side_effect=lambda article, success: sabnzbd.Assembler.process(
+                article.nzf.nzo, article.nzf, article=article
+            )
+        )
+        sabnzbd.NzbQueue.register_article = register_article
+        return register_article
+
+    def respond(self, download: ObfuscatedDownload, decoder: sabctools.Decoder, article: Article, data: bytes):
+        """The article arrives, for the assembler to act on"""
+        receive(decoder, article, data, article.nzf.file_size)
+        decode(article, next(decoder))
+        download.run_assembler()
+
+    def test_a_volume_being_streamed_is_taken_in_once_its_streams_end(self, tmp_path, streaming, written_out, taken_in):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        name = "set.part02.rar"
+        nzf = download.by_name[name]
+        first, waiting, *streamed, last, _ = download.of(name)
+        download.arrive([first])
+        decoder = sabctools.Decoder(1024 * 1024)
+        for article, _ in streamed:
+            writer = NewsWrapper.article_sink(None, article)
+            assert writer is not None
+            decoder.expect(article, writer)
+        del writer
+
+        download.load_index()
+        assert nzf.mapped_volume is None
+        # One requested now arrives before they do, on another connection
+        other = sabctools.Decoder(1024 * 1024)
+        assert NewsWrapper.article_sink(None, waiting[0]) is None
+        other.expect(waiting[0], None)
+        self.respond(download, other, *waiting)
+        for article, data in streamed:
+            assert NewsWrapper.article_sink(None, last[0]) is None
+            self.respond(download, decoder, article, data)
+
+        assert nzf.mapped_volume is not None
+        # Not with the one that waited in the article cache
+        assert taken_in[name] == [(0, 3000), (6000, 6000)]
+        assert waiting[0].on_disk
+        # Streamed into the mapped volume from here on
+        decoder.expect(last[0], NewsWrapper.article_sink(None, last[0]))
+        assert WRITERS[nzf.nzf_id].in_use
+        self.respond(download, decoder, *last)
+        registered = [article for article, _ in (waiting, *streamed, last)]
+        assert [call.args for call in streaming.call_args_list] == [(article, True) for article in registered]
+        download.finish_volumes()
+        assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
+
+    def test_a_volume_waits_for_a_stream_that_has_yet_to_begin(self, tmp_path, streaming, written_out, taken_in):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        name = "set.part02.rar"
+        nzf = download.by_name[name]
+        articles = download.of(name)
+        download.arrive(articles[:1])
+        article, data = articles[1]
+        writer = NewsWrapper.article_sink(None, article)
+
+        # Between the writer being chosen and the request being recorded
+        download.load_index()
+        assert nzf.mapped_volume is None
+        decoder = sabctools.Decoder(1024 * 1024)
+        decoder.expect(article, writer)
+        del writer
+        self.respond(download, decoder, article, data)
+
+        assert taken_in[name] == [(0, 6000)]
+        streaming.assert_called_once_with(article, True)
+        download.finish_volumes()
+        assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
+
+    def test_a_volume_whose_last_article_arrives_while_it_waits_is_taken_in_first(
+        self, tmp_path, streaming, written_out, taken_in
+    ):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        name = "set.part02.rar"
+        articles = download.of(name)
+        download.arrive(articles[:-1])
+        article, data = articles[-1]
+        decoder = sabctools.Decoder(1024 * 1024)
+        decoder.expect(article, NewsWrapper.article_sink(None, article))
+        download.load_index()
+
+        receive(decoder, article, data, article.nzf.file_size)
+        # Still held by what registers it as the assembler gets to the file
+        response = next(decoder)
+        decode(article, response)
+        download.finish(name)
+
+        assert taken_in[name] == [(0, len(download.volumes[name]))]
+        assert article.nzf.assembled
+        del response
+        download.finish_volumes()
+        assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
+
+    def test_an_article_whose_plain_write_failed_is_not_taken_in(self, tmp_path, streaming, taken_in, caplog):
+        download = self.repairable(tmp_path, "set")
+        name = "set.part02.rar"
+        nzf = download.by_name[name]
+        articles = download.of(name)
+        download.arrive(articles[:3])
+
+        # Queued writes of the second article that the disk had no room for
+        class FailingWriter:
+            in_use = closed = False
+
+            def close(self):
+                pass
+
+            def flush(self):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def failed_ranges(self):
+                return [(4000, 100)]
+
+        WRITERS[nzf.nzf_id] = failing = FailingWriter()
+        KEPT_WRITERS.append(failing)
+        del failing
+
+        download.load_index()
+
+        assert "Disk error on creating file" in caplog.text
+        assert taken_in[name] == [(0, 3000), (6000, 3000)]
+        assert nzf.write_failed
+        download.finish_volumes()
+        assert self.processed(download) == MEMBERS
+
+    @pytest.mark.parametrize("direct_unpack", [False, True])
+    @pytest.mark.parametrize("volume", [0, 2, 4])
+    @pytest.mark.parametrize("setname", ["set", "packed"])
+    def test_a_set_with_a_volume_whose_first_article_failed_is_written_out_and_repaired(
+        self, tmp_path, monkeypatch, written_out, rar_extract, setname, volume, direct_unpack
+    ):
+        monkeypatch.setattr(cfg.direct_unpack, "get", lambda: direct_unpack)
+        download = self.repairable(tmp_path, setname, article_size=500)
+        name = f"{setname}.part0{volume + 1}.rar"
+        nzf = download.by_name[name]
+        posted_name = nzf.filename
+        nzf.md5of16k = None
+        first, _ = download.of(name)[0]
+        fail(first)
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert nzf.filename == posted_name and nzf.mapped_volume is None
+        assert self.processed(download) == self.PAR2_SETS[setname][-1]
+        assert written_out.call_count == 4
+        rar_extract.assert_called_once()
+        assert decoders() == []
+
+    @pytest.mark.parametrize("refused_by, renamed", [("rars", True), ("rename", False), ("placing", False)])
+    @pytest.mark.parametrize("volume", [0, 2])
+    @pytest.mark.parametrize("setname", ["set", "packed"])
+    def test_a_set_with_a_volume_that_can_not_be_taken_in_is_written_out(
+        self, tmp_path, monkeypatch, written_out, rar_extract, setname, volume, refused_by, renamed
+    ):
+        download = self.repairable(tmp_path, setname)
+        name = f"{setname}.part0{volume + 1}.rar"
+        nzf = download.by_name[name]
+        posted_name = nzf.filename
+        download.arrive(download.of(name)[:2])
+        if refused_by == "rars":
+            add = rars.MappedExtraction.volume
+
+            def refuse(extraction, path, *args, present=None, **kwargs):
+                if present is not None:
+                    raise rars.Error("refused")
+                return add(extraction, path, *args, **kwargs)
+
+            monkeypatch.setattr(rars.MappedExtraction, "volume", refuse)
+        elif refused_by == "placing":
+            # An article had no position of its own
+            nzf.direct_written = False
+        else:
+            monkeypatch.setattr(mappedextraction, "renamer", mock.Mock(side_effect=OSError(errno.EACCES, "Denied")))
+
+        download.load_index()
+        assert nzf.mapped_volume is None
+        assert (nzf.filename == name) is renamed and (nzf.filename == posted_name) is not renamed
+        download.finish_volumes()
+
+        assert nzf.mapped_volume is None
+        # Its other volumes are never on disk for it
+        assert not ACTIVE_UNPACKERS
+        assert self.processed(download) == self.PAR2_SETS[setname][-1]
+        assert written_out.call_count == 4
+        rar_extract.assert_called_once()
+
+    def test_a_set_short_of_a_volume_is_kept_when_its_job_already_failed(self, tmp_path, written_out):
+        download = self.repairable(tmp_path, "set")
+        download.load_index()
+        download.arrive(download.of(*VOLUMES[:3]))
+        download.nzo.fail_msg = "Aborted, cannot be completed"
+        download.nzo.pp_active = True
+
+        mappedextraction.finish(download.nzo)
+
+        assert list(download.nzo.mapped_sets.sets) == ["set"]
+        written_out.assert_not_called()
+
+    @pytest.mark.parametrize("level, members, restart", [(0, MEMBERS, False), (0, MEMBERS, True), (3, PACKED, False)])
+    def test_a_complete_set_that_par2_lists_another_volume_of_is_written_out(
+        self, tmp_path, monkeypatch, level, members, restart
+    ):
+        # Decoded once the last volume was looked at
+        finished = threading.Event()
+        extract_rest = rars.MappedExtraction.extract_rest
+        monkeypatch.setattr(
+            rars.MappedExtraction, "extract_rest", lambda extraction: finished.wait(10) and extract_rest(extraction)
+        )
+        download = ObfuscatedDownload(tmp_path, build_set(members, level=level))
+        download.load_index()
+        download.finish_volumes()
+        finished.set()
+        wait_for(lambda: not decoders())
+        assert tree(download.extraction_path) == members
+        volumes = {name: data for name, data in download.volumes.items() if name != "index.par2"}
+        if restart:
+            download.restart()
+        (pack,) = download.nzo.par2packs.values()
+        pack["set.part99.rar"] = pack["set.part01.rar"]
+        download.nzo.pp_active = True
+
+        mappedextraction.finish(download.nzo, before_repair=True)
+
+        plain = tree(download.nzo.download_path)
+        assert {name: plain.get(name) for name in volumes} == volumes
+        assert tree(download.extraction_path) == {}
+        assert not download.nzo.mapped_sets.sets
+
+    @KINDS
+    def test_a_job_restarted_before_its_index_is_loaded_takes_in_what_was_written(
+        self, tmp_path, written_out, taken_in, level, members
+    ):
+        download = ObfuscatedDownload(tmp_path, build_set(members, level=level))
+        download.arrive(download.of("set.part01.rar")[:2] + download.of("set.part02.rar")[1:2])
+
+        download.restart()
+        download.load_index()
+        download.finish_volumes()
+
+        assert taken_in["set.part01.rar"] == [(0, 6000)] and taken_in["set.part02.rar"] == [(3000, 3000)]
+        assert self.processed(download) == members
+        written_out.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "arrived, size, last", [(2, 6000, False), (6, 16384, True)], ids=["downloading", "finished"]
+    )
+    def test_a_job_restarted_while_a_volume_waits_takes_it_in_afterwards(
+        self, tmp_path, streaming, written_out, taken_in, arrived, size, last
+    ):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        name = "set.part02.rar"
+        articles = download.of(name)
+        download.arrive(articles[:arrived])
+        decoder = sabctools.Decoder(1024 * 1024)
+        # Of an article that is asked for again after the restart
+        decoder.expect(None, download.by_name[name].get_writer(stream=True))
+        if not last:
+            articles[2][0].decoded = False
+        download.load_index()
+        assert name not in taken_in
+        if last:
+            # Its last pass was still to come
+            download.nzo.remove_nzf(download.by_name[name])
+
+        download.restart()
+        assert taken_in[name] == [(0, size)]
+        download.finish_volumes()
+
+        assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
+
+    @pytest.mark.parametrize("saved_before", ["the index", "it was taken in"])
+    @pytest.mark.parametrize("name", ["set.part01.rar", "set.part02.rar"])
+    def test_a_job_that_crashed_after_a_volume_was_taken_in_fetches_it_again(
+        self, tmp_path, written_out, name, saved_before
+    ):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        nzf = download.by_name[name]
+        self.stream_all(download, download.of(name)[:3])
+        saved = download.save()
+        decoder = sabctools.Decoder(1024 * 1024)
+        decoder.expect(None, nzf.get_writer(stream=True))
+        download.load_index()
+        if saved_before == "it was taken in":
+            saved = download.save()
+        # The stream ends, and the job is not saved again before the crash
+        del decoder
+        sabnzbd.Assembler.process(download.nzo, nzf)
+        download.run_assembler()
+        assert nzf.mapped_volume is not None
+
+        download.restart(saved)
+
+        nzf = download.by_name[name]
+        assert not any(article.on_disk for article in nzf.decodetable)
+        assert all(article in nzf.articles for article in nzf.decodetable[:3])
+        if saved_before == "the index":
+            download.load_index()
+        download.finish_volumes()
+        assert nzf.filename == name
+        assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
+
+    @pytest.mark.parametrize("ending", ["deleted", "discarded"])
+    def test_a_job_that_goes_while_a_volume_waits_leaves_nothing(self, tmp_path, streaming, caplog, ending):
+        download = ObfuscatedDownload(tmp_path, build_set(MEMBERS))
+        nzf = download.by_name["set.part02.rar"]
+        download.arrive(download.of("set.part02.rar")[:2])
+        decoder = sabctools.Decoder(1024 * 1024)
+        decoder.expect(None, nzf.get_writer(stream=True))
+        download.load_index()
+        assert nzf.adopt_as
+
+        if ending == "deleted":
+            download.nzo.status = Status.DELETED
+            download.nzo.purge_data()
+        else:
+            mappedextraction.discard(download.nzo)
+        del decoder
+        sabnzbd.Assembler.process(download.nzo, nzf, file_done=True)
+        download.nzo.removed_from_queue = True
+        download.run_assembler()
+
+        assert "Fatal error in Assembler" not in caplog.text
+        assert nzf.mapped_volume is None
+        assert glob.glob(os.path.join(download.nzo.admin_path, "*.rars-*")) == []
+        assert not os.path.exists(os.path.join(download.extraction_path, ".rars-mapped"))
+
+    def test_a_failed_job_retried_from_history_carries_on_with_its_set(self, tmp_path, written_out, caplog):
+        download = self.repairable(tmp_path, "set")
+        posted_names = {name: nzf.filename for name, nzf in download.by_name.items()}
+        lost, _ = download.of("set.part02.rar")[2]
+        fail(lost)
+        download.load_index()
+        download.finish_volumes()
+        self.process_job(download.nzo, "verify")
+        assert download.nzo.status == Status.FAILED
+
+        sabnzbd.Assembler = Assembler()
+        pieces = {article.article: data for article, data in download.articles}
+        caplog.clear()
+        nzo = self.retried(download, posted_names)
+        assert "Not mapping" not in caplog.text
+
+        left = [article for nzf in nzo.files for article in nzf.decodetable if not article.on_disk]
+        volumes = [article for article in left if not article.article.startswith("index")]
+        assert [article.article for article in volumes] == [lost.article]
+        (nzf,) = {article.nzf for article in volumes}
+        assert nzf.filename == "set.part02.rar" and nzf.mapped_volume is not None
+        nzf.mapped_volume.write(pieces[lost.article], 6000)
+        nzo.pp_active = True
+        mappedextraction.finish(nzo)
+        assert tree(nzo.unpack_dir_info[0]) == MEMBERS
+        written_out.assert_not_called()

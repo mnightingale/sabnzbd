@@ -244,6 +244,23 @@ class TestNzbQueue:
         assert restored and restored is not nzo
         return restored
 
+    def test_restore_leaves_a_finished_file_that_is_gone(self):
+        """A job that was never mapped, whose finished file was saved without being marked assembled"""
+        q = NzbQueue()
+        nzo = self._queue_job(q, "gone", files=2, articles=1)
+        gone, waiting = nzo.files
+        gone.finish_import()
+        (article,) = gone.decodetable
+        article.decoded = article.on_disk = True
+        assert not os.path.exists(gone.prepare_filepath())
+        nzo.remove_article(article, True)
+        q.save()
+
+        restored = self._restore(nzo)
+        assert restored.finished_files == [gone]
+        assert restored.files == [waiting]
+        assert restored.bytes_downloaded == article.bytes
+
     def test_restore_replaces_files_written_after_the_last_save(self):
         """The saved job does not know it wrote them, and they still have the names its files need"""
         q = NzbQueue()

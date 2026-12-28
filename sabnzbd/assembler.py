@@ -155,6 +155,9 @@ class Assembler(Thread):
             return True
         if nzf.nzf_id in self.queued_nzf:
             return False
+        # Adopted as soon as no stream writes it
+        if nzf.adopt_as:
+            return True
         # Always write
         if article_has_first_part and filename_checked and not import_finished:
             return True
@@ -224,6 +227,11 @@ class Assembler(Thread):
                     self.diskspace_check(nzo, nzf)
 
                 try:
+                    sabnzbd.mappedextraction.adopt(nzf, file_done)
+                    if nzf.adopt_as and not allow_non_contiguous:
+                        # Its articles wait in the cache, unless that is full
+                        continue
+
                     # Prepare filepath
                     if not (filepath := nzf.prepare_filepath()):
                         logging.debug("Prepare filepath failed for file %s in job %s", nzf.filename, nzo.final_name)

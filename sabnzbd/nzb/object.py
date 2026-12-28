@@ -78,6 +78,7 @@ from sabnzbd.filesystem import (
     set_permissions,
     long_path,
     fix_unix_encoding,
+    globber,
     get_filename,
     get_unique_filename,
     renamer,
@@ -748,10 +749,13 @@ class NzbObject(TryList):
                     setname = set_id
                 # Replaced whole and never changed in place, so readers need no lock
                 self.par2packs = {**self.par2packs, setname: pack}
+                sabnzbd.mappedextraction.find_sets_from_par2(self, pack)
                 for xnzf in itertools.chain(self.files, self.finished_files):
                     xnzf.apply_par2_file_size()
                 # See if we need to postpone some pars
                 self.postpone_pars(setname)
+                for xnzf in self.files:
+                    sabnzbd.mappedextraction.adopt(xnzf)
             else:
                 # Need to add this to the set, first need setname
                 for setname in self.par2packs:
@@ -1231,10 +1235,16 @@ class NzbObject(TryList):
         """Download again the articles of a restored job that were requested or decoded, but neither
         written nor saved"""
         refetch = []
+        journals = globber(self.admin_path, "*.rars-journal")
         for nzf in itertools.chain(self.files, self.finished_files):
             # A finished file with articles left was removed by the user
             if nzf.assembled or (nzf.deleted and nzf.articles):
                 continue
+            # Adopted since the job was saved
+            if journals and nzf.filepath and nzf.mapped_volume is None and not os.path.exists(nzf.filepath):
+                for article in nzf.decodetable:
+                    if article.on_disk:
+                        sabnzbd.mappedextraction.fetch_again(article)
             with nzf.lock:
                 for article in nzf.decodetable:
                     if not article.decoded or article.on_disk or article.failed:
@@ -1584,14 +1594,17 @@ class NzbObject(TryList):
                         self.files[pos + 1] = nzf
                         self.files[pos] = tmp_nzf
 
+    @synchronized()
     def verify_nzf_filename(self, nzf: NzbFile, yenc_filename: Optional[str] = None):
         """Get filename from par2-info or from yenc"""
         # Already done?
         if nzf.filename_checked:
             return
 
-        # If writing already started, we can't rename anymore, except a mapped volume
+        # If writing already started, we can't rename anymore, except a mapped volume or one to be
         if nzf.filepath and not sabnzbd.mappedextraction.can_rename(nzf):
+            if new_filename := self.md5of16k.get(nzf.md5of16k):
+                sabnzbd.mappedextraction.place(nzf, new_filename)
             return
 
         # If we have the md5, use it to rename
@@ -1606,6 +1619,7 @@ class NzbObject(TryList):
                     if nzf.filepath:
                         sabnzbd.mappedextraction.rename_volume(nzf)
                     nzf.apply_par2_file_size()
+                sabnzbd.mappedextraction.place(nzf, new_filename)
                 nzf.filename_checked = True
                 return
             else:

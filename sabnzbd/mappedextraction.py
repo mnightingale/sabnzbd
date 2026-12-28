@@ -24,7 +24,8 @@ import logging
 import os
 import threading
 import time
-from typing import Optional
+import weakref
+from typing import Iterable, Optional
 
 import rars
 
@@ -43,6 +44,7 @@ from sabnzbd.filesystem import (
 )
 from sabnzbd.misc import format_time_string, get_all_passwords
 from sabnzbd.nzb import Article, NzbFile, NzbObject
+from sabnzbd.nzb.file import WRITERS
 from sabnzbd.postproc import get_complete_directory, prepare_extraction_path
 
 
@@ -176,8 +178,10 @@ class MappedSets:
         self.nzo = nzo
         # Taken after the lock of the job, where both are needed
         self.lock = threading.Lock()
-        # The RAR set of each file by its NZB name, by nzf_id
+        # The RAR set of each file by its NZB name, or the name par2 has for it, by nzf_id
         self.setnames = setnames
+        # RAR sets found by the names in the par2 index, whose files are placed by the md5 it has for them
+        self.from_par2: set[str] = set()
         # RAR sets decided on, when their first file was written or once no password fitted
         self.decided: set[str] = set()
         # RAR sets whose passwords were checked
@@ -211,6 +215,7 @@ class MappedSets:
                 sets[setname] = {"start": mapped_set.start, "files": mapped_set.files, "volumes": volumes}
             return {
                 "setnames": dict(self.setnames),
+                "from_par2": set(self.from_par2),
                 "decided": set(self.decided),
                 "unpack_dir_info": unpack_dir_info,
                 "sets": sets,
@@ -232,6 +237,60 @@ def find_sets(nzo: NzbObject):
         nzo.mapped_sets = MappedSets(
             nzo, {nzf.nzf_id: setname for nzf in nzo.files if (setname := analyze_rar_filename(nzf.filename)[0])}
         )
+    else:
+        logging.info("No RAR sets to map by the NZB names of %s", nzo.final_name)
+
+
+def find_sets_from_par2(nzo: NzbObject, names: Iterable[str]):
+    """Mark a job that has no mapped sets for mapping by the names in its par2 index"""
+    if not cfg.mapped_extraction() or nzo.reuse:
+        return
+    mapped = nzo.mapped_sets
+    from_par2 = set()
+    candidates: dict[str, list[str]] = {}
+    for name in names:
+        if setname := analyze_rar_filename(name)[0]:
+            candidates.setdefault(setname, []).append(name)
+
+    finished = {nzf.filename for nzf in nzo.finished_files}
+    finished.update(nzo.md5of16k.get(nzf.md5of16k) for nzf in nzo.finished_files)
+    for setname, volumes in candidates.items():
+        if mapped and (setname in mapped.from_par2 or setname in mapped.setnames.values()):
+            continue
+        if mapped:
+            reason = "the job already has mapped sets"
+        elif not cfg.direct_write():
+            reason = "direct_write is off"
+        elif any(nzf.type == "uu" for nzf in nzo.files):
+            reason = "its files are not yEnc"
+        elif len({os.path.dirname(name) for name in volumes}) > 1:
+            reason = "it is listed in more than one folder"
+        elif finished.intersection(volumes):
+            reason = "a volume has already finished"
+        else:
+            from_par2.add(setname)
+            continue
+        logging.info("Not mapping RAR set %s of %s, %s", setname, nzo.final_name, reason)
+
+    if from_par2:
+        mapped = MappedSets(nzo, {})
+        mapped.from_par2 = from_par2
+        nzo.mapped_sets = mapped
+
+
+def place(nzf: NzbFile, filename: str):
+    """Place a file that par2 has this name for in the mapped set of its name. One that is written
+    plainly already waits for the assembler to adopt it."""
+    if not (mapped := nzf.nzo.mapped_sets):
+        return
+    setname = analyze_rar_filename(filename)[0]
+    if setname not in mapped.from_par2:
+        return
+    with nzf.lock, mapped.lock:
+        if not nzf.filepath or nzf.mapped_volume is not None:
+            mapped.setnames[nzf.nzf_id] = setname
+        elif setname in mapped.sets or setname not in mapped.decided:
+            nzf.adopt_as = filename
 
 
 def check_password(nzf: NzbFile, data: bytearray):
@@ -276,22 +335,31 @@ def open_extraction(nzo: NzbObject, directory: str) -> rars.MappedExtraction:
     )
 
 
+def merged(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The (offset, length) ranges in order, those that touch as one"""
+    joined = []
+    for start, length in sorted(ranges):
+        if joined and start <= sum(joined[-1]):
+            begin = joined[-1][0]
+            joined[-1] = (begin, max(sum(joined[-1]), start + length) - begin)
+        else:
+            joined.append((start, length))
+    return joined
+
+
 def received_articles(nzf: NzbFile) -> set[Article]:
     """The articles whose bytes the file's mapped volume still has"""
     received = []
     if nzf.mapped_volume is not None:
-        for start, length in sorted(nzf.mapped_volume.received()):
-            if received and start <= received[-1][1]:
-                received[-1][1] = max(received[-1][1], start + length)
-            else:
-                received.append([start, start + length])
+        received = merged(nzf.mapped_volume.received())
     return {
         article
         for article in nzf.decodetable
         if article.data_begin is not None
         and article.data_size
         and any(
-            start <= article.data_begin and article.data_begin + article.data_size <= end for start, end in received
+            start <= article.data_begin and article.data_begin + article.data_size <= start + length
+            for start, length in received
         )
     }
 
@@ -332,8 +400,50 @@ def open_placeholders(nzo: NzbObject):
             mapped_set.placeholder = False
 
 
+def open_set(nzo: NzbObject, setname: str) -> Optional[MappedSet]:
+    """The mapped set of this name, made for the first of its files, None when it is not mapped. Needs
+    the lock of the mapped sets."""
+    mapped = nzo.mapped_sets
+    if setname in mapped.sets or setname in mapped.decided:
+        return mapped.sets.get(setname)
+    mapped.decided.add(setname)
+    reason = None
+    if not nzo.unpack:
+        reason = "the job is not unpacked"
+    elif cfg.flat_unpack():
+        reason = "flat_unpack is on"
+    elif not cfg.mapped_extraction() or not cfg.direct_write():
+        reason = "mapped_extraction or direct_write is off"
+    else:
+        try:
+            directory, _, _, one_folder, _ = prepare_extraction_path(nzo)
+            if one_folder:
+                reason = "the job has no folder of its own"
+        except Exception:
+            logging.info("Traceback: ", exc_info=True)
+            reason = "it has no extraction folder"
+    if reason:
+        logging.info("Not mapping RAR set %s of %s, %s", setname, nzo.final_name, reason)
+        return None
+
+    logging.info("Mapping RAR set %s of %s into %s", setname, nzo.final_name, directory)
+    mapped_set = MappedSet(setname)
+    mapped_set.extraction = open_extraction(nzo, directory)
+    mapped.sets[setname] = mapped_set
+    return mapped_set
+
+
+def add_volume(mapped_set: MappedSet, nzf: NzbFile, present: Optional[list[tuple[int, int]]] = None):
+    """Map a file, with these ranges of what is at its path taken in and that file removed"""
+    nzf.mapped_volume = mapped_set.extraction.volume(nzf.filepath, size=nzf.file_size, present=present)
+    if nzf.file_size:
+        nzf.preallocated = True
+    mapped_set.nzfs.append(nzf)
+    mapped_set.hints[nzf.nzf_id] = os.path.basename(nzf.filepath)
+
+
 def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
-    """The mapped volume to write the file through, when its NZB name places it in a mapped set"""
+    """The mapped volume to write the file through, when it is placed in a mapped set"""
     if nzf.mapped_volume is not None:
         return nzf.mapped_volume
 
@@ -344,31 +454,83 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
         return None
 
     with mapped.lock:
-        if not (mapped_set := mapped.sets.get(setname)):
-            if setname in mapped.decided:
-                return None
-            mapped.decided.add(setname)
-            if not nzo.unpack or cfg.flat_unpack() or not cfg.mapped_extraction() or not cfg.direct_write():
-                return None
-
-            try:
-                directory, _, _, one_folder, _ = prepare_extraction_path(nzo)
-            except Exception:
-                logging.info("No extraction folder to map %s into", setname, exc_info=True)
-                return None
-            if one_folder:
-                return None
-
-            logging.info("Mapping RAR set %s of %s into %s", setname, nzo.final_name, directory)
-            mapped_set = mapped.sets[setname] = MappedSet(setname)
-            mapped_set.extraction = open_extraction(nzo, directory)
-
-        nzf.mapped_volume = mapped_set.extraction.volume(nzf.filepath, size=nzf.file_size)
-        if nzf.file_size:
-            nzf.preallocated = True
-        mapped_set.nzfs.append(nzf)
-        mapped_set.hints[nzf.nzf_id] = os.path.basename(nzf.filepath)
+        if mapped_set := open_set(nzo, setname):
+            add_volume(mapped_set, nzf)
     return nzf.mapped_volume
+
+
+def adopt(nzf: NzbFile, file_done: bool = False):
+    """Take a file that waits for it into its mapped set, once no decoder stream writes it. One that
+    can't be taken in stays a plain file, which leaves its set short of a volume."""
+    if not nzf.adopt_as:
+        return
+    nzo = nzf.nzo
+    with nzo.lock, nzf.file_lock:
+        # The mapped sets of a deleted or aborted job are gone
+        if not nzo.mapped_sets or nzo.status is Status.DELETED:
+            nzf.adopt_as = None
+            return
+        placed = not nzf.write_failed and nzf.direct_written
+        lost = []
+        if (writer := WRITERS.get(nzf.nzf_id)) is not None:
+            if writer.in_use and not file_done:
+                return
+            nzf.flush_writer()
+            lost = writer.failed_ranges()
+            nzf.release_kept_writer(writer)
+            if file_done:
+                writer.close()
+            # Held by a stream that has yet to begin
+            reference = weakref.ref(writer)
+            del writer
+            if reference() is not None and not file_done:
+                return
+
+        try:
+            setname = analyze_rar_filename(nzf.adopt_as)[0]
+            with nzo.mapped_sets.lock:
+                mapped_set = open_set(nzo, setname)
+            if not mapped_set:
+                return
+
+            nzf.filename_checked = True
+            if not placed:
+                logging.info("Could not take %s into its mapped set, not known where its articles are", nzf.filename)
+                return
+            written = merged(
+                (article.data_begin, article.data_size)
+                for article in nzf.decodetable
+                if article.on_disk
+                and article.data_size
+                and not any(
+                    start < article.data_begin + article.data_size and article.data_begin < start + length
+                    for start, length in lost
+                )
+            )
+
+            filename = sanitize_filename(nzf.adopt_as, allow_subdirs=True)
+            if filename != nzf.filename:
+                filename, filepath = nzo.get_unique_filepath(filename, nzf)
+                if os.path.exists(nzf.filepath):
+                    renamer(nzf.filepath, filepath)
+                nzo.renamed_file(filename, nzf.filename)
+                nzf.filename, nzf.filepath = filename, filepath
+            nzf.apply_par2_file_size()
+
+            logging.info("Taking %s of %s into mapped set %s", nzf.filename, nzo.final_name, setname)
+            if not os.path.exists(nzf.filepath):
+                written = None
+                # Adopted before a crash, and the job was not saved since
+                for article in nzf.decodetable:
+                    if article.on_disk:
+                        fetch_again(article)
+            with nzo.mapped_sets.lock:
+                add_volume(mapped_set, nzf, written)
+                nzo.mapped_sets.setnames[nzf.nzf_id] = setname
+        except (rars.Error, OSError, ValueError):
+            logging.info("Could not take %s into its mapped set", nzf.filename, exc_info=True)
+        finally:
+            nzf.adopt_as = None
 
 
 def can_rename(nzf: NzbFile) -> bool:
@@ -666,8 +828,9 @@ def reopen(nzo: NzbObject):
     with mapped.lock:
         mapped.nzo = nzo
         mapped.saved = None
+        mapped.from_par2 = state.get("from_par2", set())
         # A retry has none yet, its files have their NZB names
-        if not mapped.setnames:
+        if not mapped.from_par2 and not mapped.setnames:
             for nzf in nzo.files:
                 if setname := analyze_rar_filename(nzf.filename)[0]:
                     mapped.setnames[nzf.nzf_id] = setname
@@ -759,6 +922,12 @@ def reopen(nzo: NzbObject):
         article.on_disk = True
         nzo.remove_article(article, True)
 
+    # Those that waited to be adopted
+    for nzf in nzo.files + nzo.finished_files:
+        if mapped.from_par2 and nzf.filepath and nzf.mapped_volume is None and not nzf.assembled:
+            nzo.verify_nzf_filename(nzf)
+            adopt(nzf)
+
 
 def restore(nzo: NzbObject):
     """Take back the mapped sets a retried job left in its admin folder"""
@@ -766,6 +935,8 @@ def restore(nzo: NzbObject):
         nzo.mapped_sets = MappedSets(nzo, {})
         nzo.mapped_sets.saved = state
         reopen(nzo)
+    elif cfg.mapped_extraction():
+        logging.info("Not mapping the RAR sets of %s, a retry only carries on with those it had", nzo.final_name)
 
 
 def close(nzo: NzbObject, remove: bool = False, discard: bool = False):

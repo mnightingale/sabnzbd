@@ -116,6 +116,10 @@ class DirectUnpacker(threading.Thread):
         # Not named as a volume of any set
         if not setname:
             return
+        # Its RAR set is mapped without it
+        mapped = self.nzo.mapped_sets
+        if mapped and setname in mapped.sets and nzf.mapped_volume is None:
+            return
 
         with self.next_file_lock:
             self.finished_volumes[setname, vol] = nzf
