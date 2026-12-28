@@ -1590,8 +1590,8 @@ class NzbObject(TryList):
         if nzf.filename_checked:
             return
 
-        # If writing already started, we can't rename anymore
-        if nzf.filepath:
+        # If writing already started, we can't rename anymore, except a mapped volume
+        if nzf.filepath and not sabnzbd.mappedextraction.can_rename(nzf):
             return
 
         # If we have the md5, use it to rename
@@ -1603,6 +1603,8 @@ class NzbObject(TryList):
                     logging.info("Detected filename based on par2: %s -> %s", nzf.filename, new_filename)
                     self.renamed_file(new_filename, nzf.filename)
                     nzf.filename = new_filename
+                    if nzf.filepath:
+                        sabnzbd.mappedextraction.rename_volume(nzf)
                     nzf.apply_par2_file_size()
                 nzf.filename_checked = True
                 return
@@ -1614,6 +1616,7 @@ class NzbObject(TryList):
         # We also keep the NZB name in case it ends with ".par2" (usually correct)
         if (
             yenc_filename
+            and not nzf.filepath
             and yenc_filename != nzf.filename
             and not is_probably_obfuscated(yenc_filename)
             and not sabnzbd.par2file.has_par2_in_filename(nzf.filename)
@@ -1630,7 +1633,8 @@ class NzbObject(TryList):
         Locked so all files are verified at once without interruptions.
         """
         logging.info("Checking all filenames for %s", self.final_name)
-        for nzf_verify in self.files:
+        mapped_files = [nzf for nzf in self.finished_files if nzf.mapped_volume is not None]
+        for nzf_verify in self.files + mapped_files:
             self.verify_nzf_filename(nzf_verify)
         logging.info("Re-sorting %s after getting filename information", self.final_name)
         self.sort_nzfs()

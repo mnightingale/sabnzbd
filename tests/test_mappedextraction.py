@@ -980,6 +980,46 @@ class TestRepair:
         assert newfiles == []
         assert download.nzo.fail_msg
 
+    @pytest.mark.parametrize("written", ["begun", "finished"])
+    def test_volumes_written_before_the_par2_arrives_get_the_names_it_has(self, tmp_path, written):
+        posted_names = {name: name.replace("set.", "posted.") for name in VOLUMES}
+        download = Download(
+            tmp_path,
+            fixture_files(*VOLUMES),
+            posted_names=posted_names,
+            named_late=frozenset(VOLUMES),
+            block_size=PAR2_BLOCK_SIZE,
+        )
+        nzo = download.nzo
+        articles = download.shuffled()
+        early = articles
+        if written == "begun":
+            early = articles[: len(articles) // 2]
+        download.write(early)
+        for nzf in download.nzo.files:
+            nzf.file_size = None
+        if written == "finished":
+            download.finish_files()
+            nzo.files = []
+
+        nzo.par2packs["set"] = parse_par2_file(os.path.join(FIXTURES, "set.par2"), nzo.md5of16k)[1]
+        nzo.verify_all_filenames_and_resort()
+
+        nzfs = nzo.files + nzo.finished_files
+        assert sorted(nzf.filename for nzf in nzfs) == list(VOLUMES)
+        assert sorted(nzf.filepath for nzf in nzfs) == [download.path(name) for name in VOLUMES]
+        if written == "begun":
+            assert all(nzf.file_size == len(download.volumes[nzf.filename]) for nzf in nzfs)
+            download.write(articles[len(early) :])
+            download.finish_files()
+        nzo.pp_active = True
+        nzo.delete = True
+        mappedextraction.finish(nzo)
+        self.add_parfiles(download, "set", "set.par2")
+        assert par2_repair(nzo, "set") == (False, True)
+        assert download.unpacked() == download.extracted(MEMBERS)
+        assert tree(download.extraction_path) == MEMBERS
+
     def test_a_healthy_set_is_verified_without_reading_its_mapped_volumes(self, tmp_path, caplog):
         download = self.downloaded(tmp_path)
         self.add_parfiles(download, "set", "set.par2")

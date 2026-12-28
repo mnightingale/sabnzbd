@@ -32,7 +32,15 @@ import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd.directunpacker import analyze_rar_filename, rar_set_volumes, test_disk_performance
 from sabnzbd.constants import JOB_ADMIN, MAPPED_FILE, MAPPED_PLACEHOLDER_DIR, MAPPED_VOLUME_COPY_SIZE, Status
-from sabnzbd.filesystem import clip_path, get_unique_dir, load_data, remove_all, remove_file, renamer
+from sabnzbd.filesystem import (
+    clip_path,
+    get_unique_dir,
+    load_data,
+    remove_all,
+    remove_file,
+    renamer,
+    sanitize_filename,
+)
 from sabnzbd.misc import format_time_string, get_all_passwords
 from sabnzbd.nzb import Article, NzbFile, NzbObject
 from sabnzbd.postproc import get_complete_directory, prepare_extraction_path
@@ -361,6 +369,26 @@ def volume_for(nzf: NzbFile) -> Optional[rars.MappedVolume]:
         mapped_set.nzfs.append(nzf)
         mapped_set.hints[nzf.nzf_id] = os.path.basename(nzf.filepath)
     return nzf.mapped_volume
+
+
+def can_rename(nzf: NzbFile) -> bool:
+    """Whether the file is written through a mapped volume, and not written out as a plain file since"""
+    with nzf.lock:
+        try:
+            return volume_for(nzf) is not None and not os.path.exists(nzf.filepath)
+        except (rars.Error, OSError, ValueError):
+            logging.info("Could not map %s", nzf.filename, exc_info=True)
+            return False
+
+
+def rename_volume(nzf: NzbFile):
+    """Give a mapped volume the path of the name its file got after writing started"""
+    try:
+        filename, filepath = nzf.nzo.get_unique_filepath(sanitize_filename(nzf.filename, allow_subdirs=True), nzf)
+        nzf.mapped_volume.rename(filepath)
+        nzf.filename, nzf.filepath = filename, filepath
+    except (rars.Error, OSError, ValueError):
+        logging.info("Could not rename mapped volume %s", nzf.filepath, exc_info=True)
 
 
 def write_volume_file(volume: rars.MappedVolume, path: str):
