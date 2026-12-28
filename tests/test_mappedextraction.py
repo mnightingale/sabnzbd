@@ -1137,14 +1137,18 @@ class TestRepair:
         assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == []
 
-    def process_job(self, nzo: NzbObject, failed: Optional[str] = None, repair: bool = False) -> str:
+    def process_job(
+        self, nzo: NzbObject, failed: Optional[str] = None, repair: bool = False, unpack: bool = True
+    ) -> str:
         """Post-process a job, that failed to verify or to unpack if given, returns the folder history gets"""
         nzo.final_name = "job"
         nzo.fail_msg = ""
-        nzo.pp_active = nzo.repair = nzo.delete = True
+        nzo.pp_active = True
+        nzo.repair = repair or unpack
+        nzo.unpack = nzo.delete = unpack
         nzo.finished_files = list(nzo.files_table.values())
 
-        def unpack(*args):
+        def run_unpacker(*args):
             error, newfiles = unpacker(*args)
             return error or failed == "unpack", newfiles
 
@@ -1155,7 +1159,7 @@ class TestRepair:
             mock.patch.multiple(
                 postproc,
                 parring=parring,
-                unpacker=unpack,
+                unpacker=run_unpacker,
                 try_alt_nzb=mock.DEFAULT,
                 notifier=mock.DEFAULT,
                 history_updated=mock.DEFAULT,
@@ -1215,7 +1219,7 @@ class TestRepair:
         write_volume_file.assert_not_called()
 
     def damaged_job(
-        self, tmp_path, complete_dir, setname: str, failed, wrong=(), article_size=200, kind="missing"
+        self, tmp_path, complete_dir, setname: str, failed, wrong=(), article_size=200, kind="missing", left_out=None
     ) -> Download:
         """A set downloaded with the (volume, offset) articles missing or damaged, or wrong as only the par2 knows"""
         names, parfiles = {
@@ -1223,7 +1227,12 @@ class TestRepair:
             "packed": (PACKED_VOLUMES, ("packed.par2", "packed.vol00+30.par2")),
         }[setname]
         download = Download(tmp_path, fixture_files(*names), article_size=article_size, block_size=PAR2_BLOCK_SIZE)
+        # Nothing of it arrived
+        download.nzo.files = [nzf for nzf in download.nzo.files if nzf.filename != left_out]
         for article, data in download.articles:
+            if article.nzf.filename == left_out:
+                article.failed = True
+                continue
             key = (names.index(article.nzf.filename), article.data_begin)
             if key in failed:
                 fail(article)
@@ -1239,6 +1248,14 @@ class TestRepair:
         self.add_parfiles(download, setname, *parfiles)
         download.nzo.par2packs[setname] = parse_par2_file(download.path(parfiles[0]), {})[1]
         return download
+
+    def test_a_set_with_a_volume_that_never_arrived_is_repaired_as_files(self, tmp_path, complete_dir):
+        download = self.damaged_job(tmp_path, complete_dir, "set", failed=(), left_out="set.part03.rar")
+        storage = self.process_job(download.nzo, repair=True)
+
+        assert not download.nzo.mapped_sets.sets
+        assert download.nzo.status == Status.COMPLETED
+        assert tree(storage) == MEMBERS
 
     # One article of 200 bytes in each of 42 blocks, spread over the offsets within a block
     SPREAD = {(volume, block * 1000 + block % 5 * 200) for volume in (1, 2, 3) for block in range(1, 15)}
@@ -1405,6 +1422,18 @@ class TestRepair:
         mappedextraction.reopen(nzo)
         assert tree(self.process_job(nzo, repair=True)) == PACKED
         assert nzo.status == Status.COMPLETED
+
+    @pytest.mark.parametrize("setname, failed, repair", [("set", (), False), ("packed", ((1, 6000),), True)])
+    def test_a_job_that_is_no_longer_unpacked_is_left_as_its_volumes(
+        self, tmp_path, complete_dir, setname, failed, repair
+    ):
+        download = self.damaged_job(tmp_path, complete_dir, setname, failed, article_size=3000)
+
+        storage = self.process_job(download.nzo, repair=repair, unpack=False)
+
+        assert download.nzo.status == Status.COMPLETED
+        left = {name: data for name, data in tree(storage).items() if not name.endswith(".par2")}
+        assert left == download.volumes
 
     def failed_job(self, tmp_path, complete_dir, failed: Optional[str], missing: int = 0) -> tuple[Download, str]:
         """A job that failed with all but the last articles, returns the folder history gets"""

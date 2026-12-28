@@ -497,6 +497,23 @@ def hand_over(nzo: NzbObject, setname: str, mapped_set: MappedSet, files: list[s
     logging.info("Mapped extraction completed %s", setname)
 
 
+def leave_as_volumes(nzo: NzbObject, setname: str, mapped_set: MappedSet):
+    """Write the volumes of a mapped set out as plain files, and remove the members it extracted"""
+    for nzf in mapped_set.nzfs:
+        if not os.path.exists(nzf.filepath):
+            write_volume_file(nzf.mapped_volume, nzf.filepath)
+    members = {os.fspath(member.path) for member in mapped_set.collect_events(nzo).members if member.path}
+    # With those that were decoded
+    members.update(mapped_set.files or [])
+    mapped_set.extraction.close(remove=True)
+    for path in members:
+        if os.path.islink(path) or os.path.isfile(path):
+            remove_file(path)
+    for nzf in mapped_set.nzfs:
+        nzf.mapped_volume = None
+    del nzo.mapped_sets.sets[setname]
+
+
 def decode_stopped(nzo: NzbObject, mapped_sets: list[MappedSet]) -> bool:
     """Decode each of the mapped sets that has all its bytes and stopped at a member that is not stored,
     and wait for them. False once post-processing is cancelled."""
@@ -518,19 +535,43 @@ def decode_stopped(nzo: NzbObject, mapped_sets: list[MappedSet]) -> bool:
     return False
 
 
+def is_short(nzo: NzbObject, mapped_set: MappedSet) -> bool:
+    """Whether the mapped set lacks a volume that par2 lists or that was written as a plain file"""
+    volumes = {nzf.filename for nzf in mapped_set.nzfs}
+    # A RAR set can be mapped by another name than par2 has for its volumes
+    setnames = {analyze_rar_filename(name)[0] for name in volumes}
+    listed = {
+        sanitize_filename(name, allow_subdirs=True)
+        for par2pack in nzo.par2packs.values()
+        for name in par2pack or {}
+        if analyze_rar_filename(name)[0] in setnames
+    }
+    plain = any(
+        nzf.mapped_volume is None
+        and analyze_rar_filename(nzf.filename)[0] in setnames
+        and nzf.filepath
+        and os.path.exists(nzf.filepath)
+        for nzf in nzo.finished_files
+    )
+    return plain or not listed <= volumes
+
+
 def par2_covers(nzo: NzbObject, setname: str, mapped_set: MappedSet) -> bool:
     """Whether par2 finds every volume of the mapped set by name, to repair it through its mapped volumes"""
     volumes = sum(name == setname for name in nzo.mapped_sets.setnames.values())
-    return len(mapped_set.nzfs) == volumes and all(
-        nzo.par2_file_size(nzf.filename) is not None for nzf in mapped_set.nzfs
+    return (
+        len(mapped_set.nzfs) == volumes
+        and all(nzo.par2_file_size(nzf.filename) is not None for nzf in mapped_set.nzfs)
+        and not is_short(nzo, mapped_set)
     )
 
 
-def finish(nzo: NzbObject, before_repair: bool = False):
+def finish(nzo: NzbObject, before_repair: bool = False, unpack: bool = True):
     """Tell each mapped set nothing more is coming, and wait for those being decoded. A set whose
-    members are all in place is handed to unpacking as finished, one that wrote no member or needs
-    another password is left as plain volume files to unpack. Before repair, a set par2 covers is left
-    as it is, so a decode that waits for a missing article carries on once par2 repaired it."""
+    members are all in place is handed to unpacking as finished, one that wrote no member, needs
+    another password or is short of a volume is left as plain volume files to repair and unpack,
+    as is every mapped set of a job that is no longer unpacked. Before repair, one that par2 covers is
+    left as it is."""
     if not (mapped := nzo.mapped_sets):
         return
 
@@ -538,8 +579,18 @@ def finish(nzo: NzbObject, before_repair: bool = False):
         ending = {
             setname: mapped_set
             for setname, mapped_set in mapped.sets.items()
-            if setname not in mapped.finished and not (before_repair and par2_covers(nzo, setname, mapped_set))
+            if setname not in mapped.finished
+            and not (before_repair and unpack and par2_covers(nzo, setname, mapped_set))
         }
+        # Those of a failed job are kept for a retry
+        short = [
+            mapped_set
+            for mapped_set in ending.values()
+            if not nzo.fail_msg and (not unpack or is_short(nzo, mapped_set))
+        ]
+    if any(mapped_set.placeholder for mapped_set in short):
+        open_placeholders(nzo)
+    with mapped.lock:
         try:
             for mapped_set in ending.values():
                 if mapped_set.files is None:
@@ -550,11 +601,17 @@ def finish(nzo: NzbObject, before_repair: bool = False):
                 raise
             logging.debug("Mapped sets of %s were closed, its post-processing was cancelled", nzo.final_name)
             return
-    if not decode_stopped(nzo, list(ending.values())):
+    # Not those short of a volume, unless a decode already runs
+    decoding = [mapped_set for mapped_set in ending.values() if mapped_set not in short or mapped_set.decoder]
+    if not decode_stopped(nzo, decoding):
         return
 
     with nzo.lock, mapped.lock:
         for setname, mapped_set in ending.items():
+            if mapped_set in short:
+                logging.info("Mapped set %s of %s is left as its volumes", setname, nzo.final_name)
+                leave_as_volumes(nzo, setname, mapped_set)
+                continue
             if mapped_set.files is not None:
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
                 continue
@@ -563,16 +620,7 @@ def finish(nzo: NzbObject, before_repair: bool = False):
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
             elif status.state is rars.MappedSetState.NEEDS_PASSWORD or not mapped_set.wrote_member:
                 logging.info("Mapped extraction of %s ended as %s, unpacking its volumes", setname, status.state.value)
-                for nzf in mapped_set.nzfs:
-                    if not os.path.exists(nzf.filepath):
-                        write_volume_file(nzf.mapped_volume, nzf.filepath)
-                mapped_set.extraction.close(remove=True)
-                for member in status.members:
-                    if member.path and not os.path.isdir(member.path):
-                        remove_file(os.fspath(member.path))
-                for nzf in mapped_set.nzfs:
-                    nzf.mapped_volume = None
-                del mapped.sets[setname]
+                leave_as_volumes(nzo, setname, mapped_set)
 
 
 def complete_sets(nzo: NzbObject) -> bool:
