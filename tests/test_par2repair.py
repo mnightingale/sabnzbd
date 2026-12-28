@@ -344,6 +344,13 @@ class TestDamagedRanges:
         with mock.patch("sabnzbd.par2repair.os.fsync", side_effect=OSError(5, "I/O error")):
             assert _damaged_ranges(FakeNzf(articles), datafile(640), 640) is None
 
+    def test_a_mapped_volume_is_sized_by_rars(self, tmp_path):
+        nzf = FakeNzf([FakeArticle(0, 160), FakeArticle(160, 160, good=False), FakeArticle(320, 320)])
+        nzf.mapped_volume = mock.Mock(size=640)
+        path = str(tmp_path / "gone.bin")
+        assert _damaged_ranges(nzf, path, 640) == [(160, 160)]
+        assert _damaged_ranges(nzf, path, 600) is None
+
 
 class FakeRepairer:
     def __init__(self, block_size, files):

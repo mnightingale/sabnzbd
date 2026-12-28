@@ -1214,6 +1214,90 @@ class TestRepair:
         assert started.call_count == decodes
         write_volume_file.assert_not_called()
 
+    def damaged_job(
+        self, tmp_path, complete_dir, setname: str, failed, wrong=(), article_size=200, kind="missing"
+    ) -> Download:
+        """A set downloaded with the (volume, offset) articles missing or damaged, or wrong as only the par2 knows"""
+        names, parfiles = {
+            "set": (VOLUMES, ("set.par2", "set.vol00+04.par2", "set.vol04+30.par2")),
+            "packed": (PACKED_VOLUMES, ("packed.par2", "packed.vol00+30.par2")),
+        }[setname]
+        download = Download(tmp_path, fixture_files(*names), article_size=article_size, block_size=PAR2_BLOCK_SIZE)
+        for article, data in download.articles:
+            key = (names.index(article.nzf.filename), article.data_begin)
+            if key in failed:
+                fail(article)
+                if kind == "missing":
+                    continue
+            if key in failed or key in wrong:
+                data = bytes(byte ^ 0xFF for byte in data)
+            if key in wrong:
+                article.crc32 = crc32(data)
+                article.block_crcs = split_crcs(data, article.data_begin, PAR2_BLOCK_SIZE)
+            download.write([(article, data)])
+        download.finish_files()
+        self.add_parfiles(download, setname, *parfiles)
+        download.nzo.par2packs[setname] = parse_par2_file(download.path(parfiles[0]), {})[1]
+        return download
+
+    # One article of 200 bytes in each of 42 blocks, spread over the offsets within a block
+    SPREAD = {(volume, block * 1000 + block % 5 * 200) for volume in (1, 2, 3) for block in range(1, 15)}
+
+    @pytest.mark.parametrize("setname", ["set", "packed"])
+    def test_a_set_with_more_damaged_blocks_than_recovery_blocks_is_repaired(self, tmp_path, complete_dir, setname):
+        download = self.damaged_job(tmp_path, complete_dir, setname, self.SPREAD)
+
+        with mock.patch.object(mappedextraction, "write_volume_file") as write_volume_file:
+            storage = self.process_job(download.nzo, repair=True)
+
+        assert download.nzo.status == Status.COMPLETED
+        assert tree(storage) == {"set": MEMBERS, "packed": PACKED}[setname]
+        write_volume_file.assert_not_called()
+
+    @pytest.mark.parametrize("setname", ["set", "packed"])
+    def test_a_repair_from_damaged_ranges_that_does_not_verify_is_done_from_whole_blocks(
+        self, tmp_path, complete_dir, caplog, setname
+    ):
+        # They share a block
+        download = self.damaged_job(tmp_path, complete_dir, setname, {(1, 6000)}, {(1, 3000)}, article_size=3000)
+
+        storage = self.process_job(download.nzo, repair=True)
+
+        assert "from damaged ranges did not verify" in caplog.text
+        assert download.nzo.status == Status.COMPLETED
+        assert tree(storage) == {"set": MEMBERS, "packed": PACKED}[setname]
+
+    @pytest.mark.parametrize("kind", ["missing", "damaged"])
+    def test_a_decode_is_not_started_again_when_whole_blocks_can_not_be_repaired(
+        self, tmp_path, complete_dir, caplog, kind
+    ):
+        # Not over the headers of the later members
+        failed = self.SPREAD - {(1, 5000), (1, 6200), (2, 11200)}
+        wrong = {(volume, offset + 200) for volume, offset in failed}
+        download = self.damaged_job(tmp_path, complete_dir, "packed", failed, wrong, kind=kind)
+        decoder = download.nzo.mapped_sets.sets["packed"].decoder
+        if kind == "damaged":
+            decoder.join(10)
+            assert decoder.error
+        discard = par2repair.discard
+
+        def wait_and_discard(*args):
+            # It has read what was rebuilt wrong
+            decoder.join(10)
+            assert decoder.error
+            discard(*args)
+
+        with (
+            mock.patch.object(par2repair, "discard", wait_and_discard),
+            mock.patch.object(mappedextraction.Decoder, "start", autospec=True) as started,
+        ):
+            self.process_job(download.nzo, repair=True)
+
+        assert "from damaged ranges did not verify" in caplog.text
+        assert "not enough repair blocks" in download.nzo.fail_msg
+        assert download.nzo.status == Status.FAILED
+        started.assert_not_called()
+
     def test_a_decode_waits_while_its_job_fetches_more_recovery_blocks(self, tmp_path, complete_dir):
         download = self.packed_job(tmp_path, complete_dir, "missing")
         (decoder,) = decoders()

@@ -162,7 +162,7 @@ class MappedSet:
         return status
 
     def start_decoder(self, nzo: NzbObject):
-        repaired = any(nzf.filepath in nzo.par2_rewritten for nzf in self.nzfs)
+        repaired = not nzo.fail_msg and any(nzf.filepath in nzo.par2_rewritten for nzf in self.nzfs)
         # A decode that failed is started once more after a repair
         if not self.decoder or (self.decoder.error and repaired and not self.decoder.repaired):
             self.decoder = Decoder(nzo, self.setname, self.extraction, repaired)

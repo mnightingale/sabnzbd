@@ -496,10 +496,7 @@ def _damaged_ranges(nzf, target: str, size: int) -> Optional[list[tuple[int, int
     if not nzf.direct_written:
         return None
 
-    try:
-        if os.path.getsize(target) != size:
-            return None
-    except OSError:
+    if _written_size(nzf, target) != size:
         return None
 
     # Every article which may have written to the file, failed ones included
@@ -535,6 +532,9 @@ def _damaged_ranges(nzf, target: str, size: int) -> Optional[list[tuple[int, int
     if not covered or not ranges:
         return None
 
+    if nzf.mapped_volume is not None:
+        return ranges
+
     try:
         with open(target, "rb+") as handle:
             os.fsync(handle.fileno())
@@ -543,6 +543,16 @@ def _damaged_ranges(nzf, target: str, size: int) -> Optional[list[tuple[int, int
         return None
 
     return ranges
+
+
+def _written_size(nzf, target: str) -> Optional[int]:
+    """The size of a downloaded file, which a mapped volume gives as it is not on disk"""
+    if nzf.mapped_volume is not None:
+        return nzf.mapped_volume.size
+    try:
+        return os.path.getsize(target)
+    except OSError:
+        return None
 
 
 def _intact(article) -> bool:
@@ -573,14 +583,8 @@ def _blocks_from_articles(
     if not nzf.direct_written or not checksums or len(checksums) != blockcount:
         return None
 
-    if nzf.mapped_volume is not None:
-        # Sized by rars, its volume file is sparse or already gone
-        filesize = nzf.mapped_volume.size
-    else:
-        try:
-            filesize = os.path.getsize(target)
-        except OSError:
-            return None
+    if (filesize := _written_size(nzf, target)) is None:
+        return None
 
     # failed is set when an article failed its yEnc check or never arrived. One reloaded
     # on a retry is on disk with no crc32 and says nothing about its blocks
