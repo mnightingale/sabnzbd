@@ -467,7 +467,11 @@ class Assembler(Thread):
         if names is None:
             rar_encrypted, unwanted_file = check_encrypted_and_unwanted_files(nzo, nzf.filepath)
         else:
-            rar_encrypted = nzo.encrypted == 0 and cfg.pause_on_pwrar() and is_cloaked(nzo, nzf.filepath, names)
+            rar_encrypted = (
+                nzo.encrypted == 0
+                and cfg.pause_on_pwrar()
+                and (is_cloaked(nzo, nzf.filepath, names) or sabnzbd.mappedextraction.is_locked(nzo, nzf))
+            )
             unwanted_file = find_unwanted_file(names)
         if rar_encrypted:
             if cfg.pause_on_pwrar() == 1:

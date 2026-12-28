@@ -943,21 +943,6 @@ class TestPostProcessing:
         assert download.unpacked() == download.extracted(MEMBERS)
         assert tree(download.extraction_path) == MEMBERS
 
-    @pytest.mark.parametrize("encrypt_headers", [False, True])
-    def test_a_set_mapped_without_its_password_is_unpacked_with_one_from_the_password_file(
-        self, tmp_path, password_file, encrypt_headers
-    ):
-        volumes = build_set(MEMBERS, password="secret", encrypt_headers=encrypt_headers)
-        password_file("wrong", "secret")
-        download = self.downloaded(tmp_path, volumes)
-
-        error, newfiles = unpacker(download.nzo, download.extraction_path, False)
-
-        assert not error
-        assert sorted(newfiles) == download.extracted(MEMBERS)
-        assert tree(download.extraction_path) == MEMBERS
-        assert os.listdir(download.nzo.download_path) == []
-
     def test_a_set_found_to_need_a_password_after_a_member_is_left_as_volumes_with_no_members(self, tmp_path):
         plain, encrypted = (
             build_set({name: MEMBERS["one.bin"]}, volume_size=None, password=password)["set.part01.rar"]
@@ -2358,6 +2343,112 @@ class TestObfuscated(PostProcessing):
         assert {name: plain.get(name) for name in volumes} == volumes
         assert tree(download.extraction_path) == {}
         assert not download.nzo.mapped_sets.sets
+
+    @pytest.mark.parametrize("job_password", [None, "other"])
+    @pytest.mark.parametrize(
+        "version, encrypt_headers", [("rar50", False), ("rar50", True), ("rar29", False), ("rar29", True)]
+    )
+    @KINDS
+    def test_a_set_whose_password_is_only_in_the_password_file_is_unpacked_with_it(
+        self, tmp_path, password_file, level, members, version, encrypt_headers, job_password
+    ):
+        volumes = build_set(
+            members,
+            level=level,
+            password="secret",
+            encrypt_headers=encrypt_headers,
+            version=version,
+        )
+        password_file("wrong", "secret")
+        download = ObfuscatedDownload(tmp_path, volumes)
+        download.nzo.password = job_password
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert self.processed(download) == members
+
+    @pytest.mark.parametrize("special", [False, True])
+    @pytest.mark.parametrize("job_password", [None, "other"])
+    @pytest.mark.parametrize("action", [1, 2])
+    @pytest.mark.parametrize("version, encrypt_headers", [("rar50", False), ("rar50", True), ("rar29", True)])
+    @KINDS
+    def test_a_set_that_no_password_fits_pauses_or_aborts_the_job(
+        self,
+        tmp_path,
+        monkeypatch,
+        password_file,
+        level,
+        members,
+        version,
+        encrypt_headers,
+        action,
+        job_password,
+        special,
+    ):
+        monkeypatch.setattr(cfg.mapped_extraction, "get", lambda: special)
+        monkeypatch.setattr(cfg.pause_on_pwrar, "get", lambda: action)
+        volumes = build_set(
+            members,
+            level=level,
+            password="secret",
+            encrypt_headers=encrypt_headers,
+            version=version,
+        )
+        first = next(iter(volumes))
+        password_file("wrong")
+        download = ObfuscatedDownload(tmp_path, volumes)
+        download.nzo.password = job_password
+
+        download.load_index()
+        download.arrive(download.of(first))
+        assert bool(download.nzo.mapped_sets) is special
+        download.finish(first)
+
+        assert download.nzo.encrypted == 1
+        assert (download.nzo.status == Status.PAUSED) is (action == 1)
+        assert sabnzbd.NzbQueue.end_job.called is (action == 2)
+
+    @pytest.mark.config({"pause_on_pwrar": 1})
+    @pytest.mark.parametrize("version", ["rar50", "rar29"])
+    @KINDS
+    def test_a_set_that_the_job_password_fits_is_not_paused(
+        self, tmp_path, written_out, rar_extract, level, members, version
+    ):
+        volumes = build_set(members, level=level, password="secret", version=version)
+        download = ObfuscatedDownload(tmp_path, volumes)
+        download.nzo.password = "secret"
+
+        download.load_index()
+        download.finish_volumes()
+
+        assert download.nzo.status != Status.PAUSED
+        assert self.processed(download) == members
+        written_out.assert_not_called()
+        rar_extract.assert_not_called()
+
+    @pytest.mark.parametrize("fits", [False, True])
+    def test_the_passwords_are_checked_on_a_first_article_decoded_once_its_set_is_known(
+        self, tmp_path, password_file, written_out, fits
+    ):
+        volumes = build_set(MEMBERS, password="secret")
+        password_file("wrong", *["secret"] * fits)
+        download = ObfuscatedDownload(tmp_path, volumes)
+        download.load_index()
+        article, data = download.of("set.part01.rar")[0]
+        article.lowest_partnum = True
+        article.nzf.filename_checked = False
+        decoder = sabctools.Decoder(1024 * 1024)
+        receive(decoder, article, data, len(volumes["set.part01.rar"]))
+        assert decode_yenc(article, next(decoder)) == data
+
+        download.finish_volumes()
+
+        assert (download.nzo.correct_password == "secret") is fits
+        assert bool(download.nzo.mapped_sets.sets) is fits
+        if fits:
+            assert self.processed(download) == MEMBERS
+        written_out.assert_not_called()
 
     @KINDS
     def test_a_job_restarted_before_its_index_is_loaded_takes_in_what_was_written(

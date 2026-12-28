@@ -293,6 +293,42 @@ def place(nzf: NzbFile, filename: str):
             nzf.adopt_as = filename
 
 
+def try_passwords(nzo: NzbObject, data: bytes | bytearray) -> rars.PasswordCheck:
+    """Check the passwords of the job on the headers at the start of a volume"""
+    check = rars.check_password(data, [], allow_truncated=True)
+    if check.needs_password:
+        passwords = [password for password in get_all_passwords(nzo) if password]
+        check = rars.check_password(data, passwords, allow_truncated=True)
+    return check
+
+
+def is_locked(nzo: NzbObject, nzf: NzbFile) -> bool:
+    """Whether none of the job's passwords fits a finished mapped volume, which was mapped before they
+    could be checked"""
+    if not (mapped := nzo.mapped_sets) or nzf.mapped_volume is None:
+        return False
+    with mapped.lock:
+        if mapped.setnames.get(nzf.nzf_id) in mapped.checked:
+            return False
+    try:
+        check = try_passwords(nzo, nzf.mapped_volume.read(0, min(MAPPED_VOLUME_COPY_SIZE, nzf.mapped_volume.size)))
+    except (rars.Error, OSError, ValueError) as error:
+        logging.info("Could not check %s for a password: %s", nzf.filename, error)
+        return False
+    finally:
+        nzf.mapped_volume.close()
+
+    if not check.needs_password:
+        return False
+    if password := check.correct or next(iter(check.undetermined), None):
+        logging.info('Password "%s" fits RAR file %s', password, nzf.filename)
+        nzo.correct_password = password
+        nzo.encrypted = -1
+        return False
+    nzo.encrypted = 1
+    return True
+
+
 def check_password(nzf: NzbFile, data: bytearray):
     """Find the password of the file's RAR set from the headers in its first article. One that none of
     the job's passwords is proven to fit is not mapped, and its plain volumes are left to unpacking."""
@@ -304,10 +340,7 @@ def check_password(nzf: NzbFile, data: bytearray):
         if setname in mapped.checked or setname in mapped.decided:
             return
         try:
-            check = rars.check_password(data, [], allow_truncated=True)
-            if check.needs_password:
-                passwords = [password for password in get_all_passwords(nzo) if password]
-                check = rars.check_password(data, passwords, allow_truncated=True)
+            check = try_passwords(nzo, data)
         except rars.Error as error:
             logging.info("Could not check %s for a password: %s", nzf.filename, error)
             return
@@ -778,9 +811,19 @@ def finish(nzo: NzbObject, before_repair: bool = False, unpack: bool = True):
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
                 continue
             status = mapped_set.collect_events(nzo)
+            # How a wrong password shows in RAR 2.9 to 4.x
+            wrong_password = (
+                not before_repair
+                and not nzo.fail_msg
+                and setname not in mapped.checked
+                and any(
+                    member.info.is_encrypted and member.state is rars.MappedMemberState.FAILED
+                    for member in status.members
+                )
+            )
             if status.state is rars.MappedSetState.COMPLETE:
                 hand_over(nzo, setname, mapped_set, mapped_set.files)
-            elif status.state is rars.MappedSetState.NEEDS_PASSWORD or not mapped_set.wrote_member:
+            elif status.state is rars.MappedSetState.NEEDS_PASSWORD or wrong_password or not mapped_set.wrote_member:
                 logging.info("Mapped extraction of %s ended as %s, unpacking its volumes", setname, status.state.value)
                 leave_as_volumes(nzo, setname, mapped_set)
 
