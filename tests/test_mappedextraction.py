@@ -119,6 +119,20 @@ def build_set(
 COMPRESSIBLE = {f"dir/text{index}.txt": random.Random(index).randbytes(40_000).hex().encode() for index in range(3)}
 
 
+CLIP_ARTICLE_SIZE = 256 * 1024
+
+
+@pytest.fixture(scope="module")
+def clip() -> tuple[dict[str, bytes], dict[str, bytes]]:
+    """A member that barely compresses, as video, large enough for its packed data to be made again from
+    it, and the volumes of its set"""
+    data = bytearray(random.Random(6).randbytes(18 << 20))
+    for offset in range(0, len(data), 5000):
+        data[offset : offset + 40] = b"a phrase that comes again now and again."
+    members = {"clip.mkv": bytes(data)}
+    return members, build_set(members, level=1, volume_size=3 << 20)
+
+
 def split_crcs(data: bytes, offset: int, block_size: int) -> array.array:
     """The CRC of each piece between multiples of the par2 block size, as the decoder gives"""
     crcs = array.array("I")
@@ -130,8 +144,8 @@ def split_crcs(data: bytes, offset: int, block_size: int) -> array.array:
     return crcs
 
 
-def par2_index(files: dict[str, bytes], block_size: int = PAR2_BLOCK_SIZE) -> bytes:
-    """A par2 set of these files without recovery blocks"""
+def par2_index(files: dict[str, bytes], block_size: int = PAR2_BLOCK_SIZE, recovery: bool = False) -> bytes:
+    """A par2 set of these files without recovery blocks, or with one"""
     described = []
     for name, data in files.items():
         hash16k = hashlib.md5(data[:16384]).digest()
@@ -151,6 +165,13 @@ def par2_index(files: dict[str, bytes], block_size: int = PAR2_BLOCK_SIZE) -> by
     for file_id, description, checksums in described:
         packets.append((b"PAR 2.0\0FileDesc", file_id + description))
         packets.append((b"PAR 2.0\0IFSC\0\0\0\0", file_id + checksums))
+    if recovery:
+        # The one of exponent 0 is all blocks XORed
+        block = 0
+        for data in files.values():
+            for offset in range(0, len(data), block_size):
+                block ^= int.from_bytes(data[offset : offset + block_size].ljust(block_size, b"\0"), "little")
+        packets.append((b"PAR 2.0\0RecvSlic", struct.pack("<I", 0) + block.to_bytes(block_size, "little")))
     index = b""
     for kind, body in packets:
         hashed = hashlib.md5(main).digest() + kind + body
@@ -1035,6 +1056,25 @@ class PostProcessing:
         mappedextraction.restore(nzo)
         return nzo
 
+    def retry(self, download: Download) -> tuple[NzbObject, int]:
+        """Retry the job and download what it still needs, returns the number of articles that was"""
+        sabnzbd.Assembler = Assembler()
+        pieces = {(article.nzf.filename, article.data_begin): data for article, data in download.articles}
+        nzo = self.retried(download)
+        fetched = []
+        for nzf in nzo.files_table.values():
+            nzf.file_size = len(download.volumes[nzf.filename])
+            offset = 0
+            for article in nzf.decodetable:
+                data = pieces[nzf.filename, offset]
+                article.data_begin = offset
+                article.data_size = article.decoded_size = len(data)
+                offset += len(data)
+                if not article.on_disk:
+                    fetched.append((article, data))
+        download.fetch(fetched)
+        return nzo, len(fetched)
+
     @pytest.fixture
     def complete_dir(self, tmp_path, monkeypatch) -> str:
         path = os.path.join(tmp_path, "complete")
@@ -1572,25 +1612,6 @@ class TestRepair(PostProcessing):
         download.finish_files()
         return download, self.process_job(download.nzo, failed)
 
-    def retry(self, download: Download) -> tuple[NzbObject, int]:
-        """Retry the job and download what it still needs, returns the number of articles that was"""
-        sabnzbd.Assembler = Assembler()
-        pieces = {(article.nzf.filename, article.data_begin): data for article, data in download.articles}
-        nzo = self.retried(download)
-        fetched = []
-        for nzf in nzo.files_table.values():
-            nzf.file_size = len(download.volumes[nzf.filename])
-            offset = 0
-            for article in nzf.decodetable:
-                data = pieces[nzf.filename, offset]
-                article.data_begin = offset
-                article.data_size = article.decoded_size = len(data)
-                offset += len(data)
-                if not article.on_disk:
-                    fetched.append((article, data))
-        download.fetch(fetched)
-        return nzo, len(fetched)
-
     @pytest.mark.parametrize("value, folder_rename", [("failed", True), ("job", True), ("job", False)])
     def test_a_failed_job_deleted_from_history_with_its_files_leaves_no_failed_folder(
         self, tmp_path, monkeypatch, complete_dir, value, folder_rename
@@ -1721,6 +1742,73 @@ class TestRepair(PostProcessing):
         download.unpacked()
         assert tree(download.extraction_path) == MEMBERS
         assert os.listdir(download.nzo.download_path) == []
+
+
+@pytest.mark.usefixtures("mapped_on", "assembler")
+class TestBarelyCompressible(PostProcessing):
+    """A compressed set whose packed data is not kept once it is decoded, but made again from that"""
+
+    @pytest.fixture(autouse=True)
+    def no_decoder_left(self):
+        yield
+        assert decoders() == []
+
+    def downloading(self, tmp_path, volumes: dict[str, bytes], missing: Optional[str] = None) -> Download:
+        """A job of these volumes, the third article of one of them failed if given"""
+        download = Download(tmp_path, volumes, article_size=CLIP_ARTICLE_SIZE, block_size=CLIP_ARTICLE_SIZE)
+        download.nzo.repair = download.nzo.delete = download.nzo.pp_active = True
+        for article, _ in download.articles:
+            if (article.nzf.filename, article.data_begin) == (missing, 2 * CLIP_ARTICLE_SIZE):
+                fail(article)
+        return download
+
+    def add_par2(self, download: Download):
+        path = download.path("set.vol0+1.par2")
+        with open(path, "wb") as file:
+            file.write(par2_index(download.volumes, CLIP_ARTICLE_SIZE, recovery=True))
+        parfile = SimpleNamespace(filename="set.vol0+1.par2", completed=True, blocks=0)
+        download.nzo.extrapars["set"] = [parfile]
+        download.nzo.par2packs["set"] = parse_par2_file(path, {})[1]
+
+    def let_go_of(self, download: Download, *names: str) -> bool:
+        """Whether the journals of these volumes only have a small part of them"""
+        journals = [os.path.join(download.nzo.admin_path, f"{name}.rars-journal") for name in names]
+        return all(os.path.getsize(path) * 4 < len(download.volumes[os.path.basename(path)[:-13]]) for path in journals)
+
+    def read_back(self, download: Download) -> dict[str, bytes]:
+        volumes = {nzf.filename: nzf.mapped_volume.read(0, nzf.mapped_volume.size) for nzf in download.nzo.files}
+        for nzf in download.nzo.files:
+            nzf.mapped_volume.close()
+        return volumes
+
+    @pytest.mark.parametrize("unseen", [False, True])
+    def test_a_missing_or_wrong_article_is_repaired_from_volumes_that_were_let_go_of(
+        self, tmp_path, complete_dir, clip, unseen
+    ):
+        members, volumes = clip
+        names = list(volumes)
+        missing = names[4]
+        if unseen:
+            missing = None
+        download = self.downloading(tmp_path, volumes, missing=missing)
+        self.add_par2(download)
+        if unseen:
+            # Wrong as only the par2 knows
+            index = [i for i, (article, _) in enumerate(download.articles) if article.nzf.filename == names[4]][2]
+            wrong, data = download.articles[index]
+            data = bytes(byte ^ 0xFF for byte in data)
+            download.articles[index] = (wrong, data)
+            wrong.crc32 = crc32(data)
+            wrong.block_crcs = split_crcs(data, wrong.data_begin, CLIP_ARTICLE_SIZE)
+
+        download.receive_files(*download.nzo.files)
+        wait_for(lambda: self.let_go_of(download, *names[:3]), timeout=10)
+        with mock.patch.object(mappedextraction, "write_volume_file") as write_volume_file:
+            self.process_job(download.nzo, repair=True)
+
+        assert download.nzo.status == Status.COMPLETED
+        assert tree(complete_dir) == {"job/clip.mkv": members["clip.mkv"]}
+        write_volume_file.assert_not_called()
 
 
 @pytest.mark.usefixtures("mapped_on", "assembler")

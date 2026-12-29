@@ -365,6 +365,7 @@ def open_extraction(nzo: NzbObject, directory: str) -> rars.MappedExtraction:
         restore_times=not cfg.ignore_unrar_dates(),
         restore_modes=False,
         keep_journals=True,
+        rebuild_packed=True,
     )
 
 
