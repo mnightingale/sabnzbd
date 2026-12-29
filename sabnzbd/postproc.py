@@ -388,8 +388,16 @@ class PostProcessor(Thread):
 
 
 def process_job(nzo: NzbObject) -> Optional[bool]:
-    """Process one job. False when it went back to the queue for more par2 files, None when a
+    """Process one job. False when it went back to the queue to download more, None when a
     shutdown closed its mapped sets, for it to start over after the restart"""
+    if nzo.mapped_sets and nzo.mapped_sets.lost and not nzo.files and not nzo.fail_msg:
+        nzo.reset_lost_articles()
+        if nzo.files:
+            logging.info("Sending %s back to the queue, a restart lost some of its data", nzo.final_name)
+            nzo.status = Status.QUEUED
+            sabnzbd.NzbQueue.add(nzo, quiet=True)
+            return False
+
     start = time.time()
 
     # keep track of whether we can continue

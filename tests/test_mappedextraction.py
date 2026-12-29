@@ -1602,6 +1602,57 @@ class TestRepair(PostProcessing):
         assert tree(self.process_job(download.nzo)) == MEMBERS
         assert download.nzo.status == Status.COMPLETED
 
+    def waiting_over_a_restart(self, download: Download):
+        """Load the job as the post-processor does that it waited for when SABnzbd was restarted"""
+        pieces = {article.article: data for article, data in download.articles}
+        nzo = download.nzo
+        nzo.nzo_id = "waiting"
+        for nzf in nzo.files:
+            nzf.deleted = True
+        nzo.files = []
+        # The stand-ins for its par2 files do not load again
+        parfiles, nzo.extrapars = nzo.extrapars, {}
+        # Saved before the assembler wrote its last article
+        nzo.finished_files[0].decodetable[-1].on_disk = False
+        saved = pickle.dumps(nzo)
+        mappedextraction.close(nzo)
+        loaded = RestrictedUnpickler(io.BytesIO(saved)).load()
+        loaded.extrapars = parfiles
+        with (
+            mock.patch.object(sabnzbd.filesystem, "load_admin", return_value=(3, [("waiting", "job/data")])),
+            mock.patch.object(sabnzbd.filesystem, "load_data", return_value=loaded),
+            mock.patch.object(postproc.PostProcessor, "save"),
+        ):
+            (download.nzo,) = postproc.PostProcessor().history_queue
+        download.articles = [
+            (article, pieces[article.article]) for nzf in download.nzo.finished_files for article in nzf.decodetable
+        ]
+
+    def test_a_job_waiting_to_be_post_processed_downloads_again_what_a_restart_lost(self, tmp_path, complete_dir):
+        # Without its first header the rest of the volume and the ones after it are held
+        download = self.damaged_job(tmp_path, complete_dir, "set", {(1, 0)}, article_size=3000)
+        self.waiting_over_a_restart(download)
+
+        with (
+            mock.patch.object(sabnzbd, "NzbQueue", create=True) as nzb_queue,
+            mock.patch.object(sabnzbd, "db_pool", create=True),
+        ):
+            assert postproc.process_job(download.nzo) is False
+        nzb_queue.add.assert_called_once_with(download.nzo, quiet=True)
+        assert {nzf.filename for nzf in download.nzo.files} >= set(VOLUMES[1:])
+        download.fetch([(article, data) for article, data in download.articles if article in article.nzf.articles])
+        download.finish_files()
+
+        assert tree(self.process_job(download.nzo, repair=True)) == MEMBERS
+        assert download.nzo.status == Status.COMPLETED
+
+    def test_a_job_waiting_to_be_post_processed_that_lost_nothing_is_not_downloaded_again(self, tmp_path, complete_dir):
+        download = self.damaged_job(tmp_path, complete_dir, "set", failed=(), article_size=3000)
+        self.waiting_over_a_restart(download)
+
+        assert tree(self.process_job(download.nzo, repair=True)) == MEMBERS
+        assert download.nzo.files == []
+
     def failed_job(self, tmp_path, complete_dir, failed: Optional[str], missing: int = 0) -> tuple[Download, str]:
         """A job that failed with all but the last articles, returns the folder history gets"""
         download = Download(tmp_path, build_set(MEMBERS))

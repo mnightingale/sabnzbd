@@ -192,6 +192,8 @@ class MappedSets:
         self.finished: dict[str, list[str]] = {}
         # What a restart or a retry creates the mapped sets again from
         self.saved: Optional[dict] = None
+        # Whether a restart lost data that was downloaded
+        self.lost = False
 
     def state(self) -> dict:
         """The mapped sets by the names of their volumes, for a restart or a retry to create them again"""
@@ -968,6 +970,8 @@ def reopen(nzo: NzbObject):
                     if article.data_begin is None or not article.data_size or article.failed:
                         continue
                     kept = article in received
+                    if not kept and article not in nzf.articles:
+                        mapped.lost = True
                     if article.on_disk and not kept:
                         fetch_again(article)
                     elif kept and article in nzf.articles and crcs.get(article) is not None:

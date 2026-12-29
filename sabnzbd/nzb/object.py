@@ -1269,6 +1269,8 @@ class NzbObject(TryList):
         # The servers they list can have been given articles that never arrived
         for nzf in self.files:
             nzf.reset_try_list()
+        if self.mapped_sets:
+            self.mapped_sets.lost = False
 
     @synchronized()
     def add_parfile(self, parfile: NzbFile) -> bool:
