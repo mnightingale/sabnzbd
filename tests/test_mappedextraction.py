@@ -47,8 +47,9 @@ import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd import mappedextraction, newsunpack, par2repair, postproc
 from sabnzbd.api import _api_history_delete
+from sabnzbd.articlecache import ArticleCache
 from sabnzbd.assembler import Assembler
-from sabnzbd.constants import JOB_ADMIN, Status
+from sabnzbd.constants import JOB_ADMIN, MEBI, Status
 from sabnzbd.decoder import decode, decode_yenc
 from sabnzbd.directunpacker import ACTIVE_UNPACKERS, DirectUnpacker
 from sabnzbd.filesystem import RestrictedUnpickler
@@ -477,7 +478,12 @@ def mapped_on(monkeypatch):
 def assembler(tmp_path, monkeypatch):
     monkeypatch.setattr(NzbObject, "admin_path", property(lambda nzo: os.path.join(tmp_path, "admin")))
     sabnzbd.Downloader = SimpleNamespace(paused=False)
-    sabnzbd.ArticleCache = SimpleNamespace(load_article=lambda article: None, purge_articles=lambda articles: None)
+    sabnzbd.ArticleCache = SimpleNamespace(
+        load_article=lambda article: None,
+        purge_articles=lambda articles: None,
+        lend=lambda extraction: None,
+        take_back=lambda extraction: None,
+    )
     sabnzbd.Assembler = Assembler()
     monkeypatch.setattr(sabnzbd, "PostProcessor", SimpleNamespace(rar_cancellation=None), raising=False)
     sorter = SimpleNamespace(sorter_active=False)
@@ -1809,6 +1815,71 @@ class TestBarelyCompressible(PostProcessing):
         assert download.nzo.status == Status.COMPLETED
         assert tree(complete_dir) == {"job/clip.mkv": members["clip.mkv"]}
         write_volume_file.assert_not_called()
+
+    @pytest.fixture
+    def cache(self) -> ArticleCache:
+        sabnzbd.ArticleCache = ArticleCache()
+        sabnzbd.ArticleCache.new_limit(240 * MEBI)
+        return sabnzbd.ArticleCache
+
+    def test_what_waits_to_be_decoded_is_held_in_memory_lent_by_the_cache(self, tmp_path, clip, cache):
+        members, volumes = clip
+        names = list(volumes)
+        download = self.downloading(tmp_path, volumes, missing=names[1])
+        limit = cache.cache_info().cache_limit
+
+        download.receive_files(download.nzo.files[0])
+        lent = limit - cache.cache_info().cache_limit
+        assert lent > sum(map(len, volumes.values()))
+        download.receive_files(*download.nzo.files[1:])
+        extraction = download.nzo.mapped_sets.sets["set"].extraction
+        assert extraction.status().memory > sum(len(volumes[name]) for name in names[2:])
+        journals = [os.path.join(download.nzo.admin_path, f"{name}.rars-journal") for name in names[2:]]
+        assert sum(map(os.path.getsize, journals)) < 1024
+        # The one that was missing comes from another server
+        article, data = next((article, data) for article, data in download.articles if article.failed)
+        article.failed = False
+        download.write([(article, data)])
+        wait_for(lambda: not decoders(), timeout=10)
+
+        assert tree(download.extraction_path) == members
+        assert extraction.status().memory == 0
+        assert cache.cache_info().cache_limit == limit
+        assert sum(map(os.path.getsize, journals)) < len(volumes[names[2]])
+        assert self.read_back(download) == volumes
+
+    @pytest.mark.parametrize("ends", ["deleted", "written out", "shut down"])
+    def test_a_set_that_still_holds_data_keeps_its_memory_until_it_is_closed(self, tmp_path, clip, cache, ends):
+        _, volumes = clip
+        names = list(volumes)
+        download = self.downloading(tmp_path, volumes, missing=names[1])
+        limit = cache.cache_info().cache_limit
+        download.receive_files(*download.nzo.files)
+        extraction = download.nzo.mapped_sets.sets["set"].extraction
+
+        extraction.finish()
+        wait_for(lambda: not decoders(), timeout=10)
+        assert extraction.status().memory > 0
+        assert cache.cache_info().cache_limit < limit
+        if ends == "written out":
+            mappedextraction.finish(download.nzo)
+            written = tree(download.nzo.download_path)
+            assert [name for name in names if written[name] != volumes[name]] == [names[1]]
+        else:
+            mappedextraction.close(download.nzo, remove=ends == "deleted")
+
+        assert cache.cache_info().cache_limit == limit
+
+    def test_a_set_decoded_after_the_download_is_lent_nothing(self, tmp_path, monkeypatch, clip, cache):
+        members, volumes = clip
+        monkeypatch.setattr(cfg.direct_unpack, "get", lambda: False)
+        download = self.downloading(tmp_path, volumes)
+        download.receive_files(*download.nzo.files)
+        with mock.patch.object(cache, "lend") as lend:
+            mappedextraction.finish(download.nzo)
+
+        lend.assert_not_called()
+        assert tree(download.extraction_path) == members
 
 
 @pytest.mark.usefixtures("mapped_on", "assembler")

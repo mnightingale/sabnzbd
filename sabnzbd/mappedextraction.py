@@ -97,6 +97,7 @@ class Decoder(threading.Thread):
         except (rars.Error, OSError, ValueError) as error:
             logging.info("Decoding mapped set %s stopped: %s", self.setname, error)
             self.error = error
+        take_back_memory(self.extraction)
 
     def volumes_read(self) -> int:
         try:
@@ -355,8 +356,19 @@ def check_password(nzf: NzbFile, data: bytearray):
             mapped.decided.add(setname)
 
 
+def take_back_memory(extraction: rars.MappedExtraction):
+    """Give the article cache back what it lent a mapped set, unless that still holds data, which it only
+    lets go of once closed"""
+    try:
+        if extraction.status().memory:
+            return
+    except ValueError:
+        logging.debug("Mapped set was closed, it holds nothing")
+    sabnzbd.ArticleCache.take_back(extraction)
+
+
 def open_extraction(nzo: NzbObject, directory: str) -> rars.MappedExtraction:
-    # Bytes that wait to be placed or decoded go to disk
+    # Bytes that wait to be placed or decoded go to disk, until the article cache lends it memory
     return rars.MappedExtraction(
         directory,
         nzo.admin_path,
@@ -629,6 +641,7 @@ def file_done(nzo: NzbObject, nzf: NzbFile) -> Optional[list[str]]:
             if status.state is rars.MappedSetState.STOPPED:
                 names += volume_names(nzo, nzf)
                 if not mapped_set.decoder and can_decode(nzo):
+                    sabnzbd.ArticleCache.lend(mapped_set.extraction)
                     mapped_set.start_decoder(nzo)
                 return names
             if not status.stop or mapped_set.wrote_member or mapped_set.decoder:
@@ -702,6 +715,7 @@ def leave_as_volumes(nzo: NzbObject, setname: str, mapped_set: MappedSet):
     # With those that were decoded
     members.update(mapped_set.files or [])
     mapped_set.extraction.close(remove=True)
+    take_back_memory(mapped_set.extraction)
     for path in members:
         if os.path.islink(path) or os.path.isfile(path):
             remove_file(path)
@@ -995,6 +1009,7 @@ def close(nzo: NzbObject, remove: bool = False, discard: bool = False):
                     mapped_set.extraction.close(remove=remove)
                 except (rars.Error, OSError, ValueError):
                     logging.info("Could not close mapped set %s", mapped_set.setname, exc_info=True)
+                take_back_memory(mapped_set.extraction)
         if discard and nzo.unpack_dir_info:
             directory, _, _, one_folder, _ = nzo.unpack_dir_info
             # Without a job folder it holds other jobs too

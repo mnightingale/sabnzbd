@@ -132,6 +132,8 @@ NTTP_MAX_BUFFER_SIZE = int(10 * MEBI)
 DEF_PIPELINING_REQUESTS = 2
 # Article cache capacity factor to force a non-contiguous flush to disk, no later than the downloader is held back
 ARTICLE_CACHE_NON_CONTIGUOUS_FLUSH_PERCENTAGE = ASSEMBLER_DELAY_FILL
+# Share of the article cache limit that mapped sets are lent while they are decoded
+ARTICLE_CACHE_LENT_PERCENTAGE = 0.25
 # Memory left to the rest of the system when capping the article cache
 ARTICLE_CACHE_RESERVED_MEMORY = int(512 * MEBI)
 # Headroom left for the rest of SABnzbd when sizing par2's buffers

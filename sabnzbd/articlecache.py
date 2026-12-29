@@ -25,12 +25,15 @@ import struct
 import time
 from typing import Collection, Optional
 
+import rars
+
 import sabnzbd
 import sabnzbd.cfg as cfg
 from sabnzbd.decorators import synchronized
 from sabnzbd.constants import (
     GIGI,
     ANFO,
+    ARTICLE_CACHE_LENT_PERCENTAGE,
     ARTICLE_CACHE_NON_CONTIGUOUS_FLUSH_PERCENTAGE,
     ARTICLE_CACHE_RESERVED_MEMORY,
 )
@@ -41,6 +44,9 @@ from sabnzbd.misc import to_units, get_memory
 # The counters need to be made atomic to ensure consistency.
 ARTICLE_COUNTER_LOCK = threading.RLock()
 
+# Taken before the counter lock, where both are needed
+LENDING_LOCK = threading.Lock()
+
 _SECONDS_BETWEEN_FLUSHES = 0.5
 
 
@@ -49,8 +55,10 @@ class ArticleCache(threading.Thread):
         super().__init__()
         self.shutdown = False
         self.__direct_write: bool = bool(cfg.direct_write())
-        self.__cache_limit_org = 0
+        # The limit with what is lent of it, and without
+        self.__full_limit = 0
         self.__cache_limit = 0
+        self.__borrowers: list[rars.MappedExtraction] = []
         self.__cache_size = 0
         self.__article_table: dict[Article, bytearray] = {}  # Dict of buffered articles
         self.__cache_size_cv: threading.Condition = threading.Condition(ARTICLE_COUNTER_LOCK)
@@ -124,17 +132,50 @@ class ArticleCache(threading.Thread):
     def cache_info(self):
         return ANFO(len(self.__article_table), abs(self.__cache_size), self.__cache_limit)
 
-    @synchronized(ARTICLE_COUNTER_LOCK)
-    def new_limit(self, limit: int):
-        """Called when cache limit changes"""
-        self.__cache_limit_org = limit
+    @synchronized(LENDING_LOCK)
+    def new_limit(self, limit: int) -> int:
+        """Called when cache limit changes, returns the limit with what is lent of it"""
         if limit < 0:
-            self.__cache_limit = self.__cache_upper_limit
+            self.__full_limit = self.__cache_upper_limit
         else:
-            self.__cache_limit = min(limit, self.__cache_upper_limit)
-        self.__non_contiguous_trigger = int(self.__cache_limit * ARTICLE_CACHE_NON_CONTIGUOUS_FLUSH_PERCENTAGE)
+            self.__full_limit = min(limit, self.__cache_upper_limit)
+        self.__divide_limit()
+        return self.__full_limit
+
+    @synchronized(LENDING_LOCK)
+    def lend(self, extraction: rars.MappedExtraction):
+        """Lend a mapped set memory for what it can't decode yet, none while there is none left"""
+        self.__borrowers.append(extraction)
+        self.__divide_limit()
+
+    @synchronized(LENDING_LOCK)
+    def take_back(self, extraction: rars.MappedExtraction):
+        """Take back what a mapped set was lent, if anything"""
+        if extraction in self.__borrowers:
+            self.__borrowers.remove(extraction)
+            self.__set_hold_budget(extraction, 0)
+            self.__divide_limit()
+
+    def __divide_limit(self):
+        """Give the mapped sets their shares, and the articles the rest"""
+        shares = cfg.direct_unpack_threads()
+        share = int(self.__full_limit * ARTICLE_CACHE_LENT_PERCENTAGE / shares)
+        with ARTICLE_COUNTER_LOCK:
+            self.__cache_limit = self.__full_limit - share * min(shares, len(self.__borrowers))
+            self.__non_contiguous_trigger = int(self.__cache_limit * ARTICLE_CACHE_NON_CONTIGUOUS_FLUSH_PERCENTAGE)
         if self.__cache_limit:
             logging.debug("Article cache trigger:%s", to_units(self.__non_contiguous_trigger))
+        for extraction in self.__borrowers[:shares]:
+            self.__set_hold_budget(extraction, share)
+        for extraction in self.__borrowers[shares:]:
+            self.__set_hold_budget(extraction, 0)
+
+    @staticmethod
+    def __set_hold_budget(extraction: rars.MappedExtraction, size: int):
+        try:
+            extraction.set_hold_budget(size)
+        except ValueError:
+            logging.debug("Mapped set was closed, it holds nothing")
 
     @synchronized(ARTICLE_COUNTER_LOCK)
     def reserve_space(self, data_size: int) -> bool:

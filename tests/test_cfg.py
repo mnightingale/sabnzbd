@@ -221,5 +221,6 @@ class TestCacheLimit:
             mock.patch.object(cfg.cache_limit, "get", return_value=cache_limit),
             mock.patch("sabnzbd.assembler.sabctools.set_write_behind") as set_write_behind,
         ):
+            article_cache.lend(mock.Mock())
             cfg.new_limit()
         set_write_behind.assert_called_once_with(WRITE_BEHIND_THREADS, expected)

@@ -795,8 +795,7 @@ def new_limit():
     """Callback for article cache changes"""
     if sabnzbd.__INITIALIZED__:
         # Only update after full startup
-        sabnzbd.ArticleCache.new_limit(cache_limit.get_int())
-        sabnzbd.Assembler.new_limit(sabnzbd.ArticleCache.cache_info().cache_limit)
+        sabnzbd.Assembler.new_limit(sabnzbd.ArticleCache.new_limit(cache_limit.get_int()))
 
 
 def new_direct_write():
